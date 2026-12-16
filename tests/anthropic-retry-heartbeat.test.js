@@ -1,6 +1,8 @@
 // Set before anything pulls in config/index.js, which snapshots env at load.
 // node --test runs each file in its own process, so this cannot leak.
 process.env.ANTHROPIC_PING_INTERVAL_MS = '1000';
+process.env.AGENT_TURN_MAX_ATTEMPTS = '3';
+process.env.FALLBACK_CLEANER_ENABLED = 'false';
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');

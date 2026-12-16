@@ -28,6 +28,10 @@ const assert = require('node:assert/strict')
 const { Readable } = require('node:stream')
 
 process.env.API_KEY = process.env.API_KEY || 'test-only-key'
+process.env.AGENT_TURN_MAX_ATTEMPTS = '3'
+process.env.AGENT_TURN_ACCEPT_BARE_FINAL = 'false'
+process.env.AGENT_TURN_ALLOW_PROSE_WITH_TOOLS = 'false'
+process.env.FALLBACK_CLEANER_ENABLED = 'false'
 
 const { parseAgentControlText, buildAgentRetryHint, stripAgentTags } = require('../src/utils/agent-turn.js')
 const { runOpenAIAgentTurn } = require('../src/utils/openai-agent-runtime.js')
@@ -353,11 +357,8 @@ test('residuo: el markdown de imagen que el proxy antepone sobrevive al pelado',
 
 test('gate: el hint de invalid_control nombra la restriccion que se sigue exigiendo', () => {
   const hint = buildAgentRetryHint('invalid_control')
-  // Con el desanclaje, invalid_control ya solo significa tags desbalanceados/duplicados.
-  // El hint tiene que decir ESO; el texto anterior ("malformed or mixed wrapper") no le
-  // decia al modelo que arreglar, y por eso los 3 intentos fallaban identicos.
-  assert.match(hint, /exactly one/i)
-  assert.match(hint, /<agent_final>/)
+  assert.match(hint, /unbalanced/i)
+  assert.match(hint, /<tool_call>/)
 })
 
 // ------------------------------------------------------------------------------- logger

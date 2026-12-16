@@ -313,6 +313,62 @@ const isThinkingEnabled = async (model, enable_thinking, thinking_budget) => {
 }
 
 /**
+ * 判断客户端是否显式要求开启联网搜索（-search 模型后缀、显式搜索参数或 Anthropic server web_search 工具）。
+ * @param {{ model?: string, chatType?: string, requestBody?: Object }} [params]
+ * @returns {boolean}
+ */
+const isExplicitSearchRequested = ({ model, chatType, requestBody } = {}) => {
+    if (chatType === 'search') return true
+    if (typeof model === 'string' && model.includes('-search')) return true
+    if (requestBody && typeof requestBody === 'object') {
+        if (requestBody.enable_search === true || requestBody.web_search === true || requestBody.enable_web_search === true) {
+            return true
+        }
+        if (Array.isArray(requestBody.tools) && requestBody.tools.some(t => typeof t?.type === 'string' && /^web_search/i.test(t.type))) {
+            return true
+        }
+    }
+    return false
+}
+
+/**
+ * 构造发往 Qwen 网页端上游的 messages[0].feature_config。
+ * 当客户端携带 tools[]（且未显式要求开启搜索）且 FORCE_DISABLE_WEB_TOOLS_WHEN_AGENT=true 时，
+ * 强制关闭网页端默认联网搜索、代码解释器、画布/Artifacts 等内置功能开关，防止模型绕开 XML 工具协议。
+ * @param {{ thinkingConfig?: Object, chatType?: string, hasTools?: boolean, model?: string, requestBody?: Object }} [params]
+ * @returns {{ featureConfig: Object, disableWebTools: boolean, explicitSearch: boolean }}
+ */
+const buildUpstreamFeatureConfig = ({ thinkingConfig, chatType, hasTools, model, requestBody } = {}) => {
+    const config = require('../config/index.js')
+    const explicitSearch = isExplicitSearchRequested({ model, chatType, requestBody })
+    const disableWebTools = !!(hasTools && config.forceDisableWebToolsWhenAgent && !explicitSearch)
+
+    const featureConfig = {
+        output_schema: 'phase',
+        thinking_enabled: !!thinkingConfig?.thinking_enabled,
+        research_mode: 'normal',
+        auto_thinking: true,
+        thinking_mode: 'Auto',
+        thinking_format: 'summary',
+        auto_search: disableWebTools ? false : true
+    }
+
+    if (thinkingConfig?.budget) {
+        featureConfig.thinking_budget = thinkingConfig.budget
+    }
+
+    if (disableWebTools) {
+        featureConfig.web_search = false
+        featureConfig.search = false
+        featureConfig.code_interpreter = false
+        featureConfig.artifacts = false
+        featureConfig.enable_artifacts = false
+    }
+
+    return { featureConfig, disableWebTools, explicitSearch }
+}
+
+/**
  * 解析模型名称,移除特殊后缀
  * @param {string} model - 原始模型名称
  * @returns {string} 解析后的模型名称
@@ -878,6 +934,8 @@ module.exports = {
     attachMediaToLastMessage,
     isChatType,
     isThinkingEnabled,
+    isExplicitSearchRequested,
+    buildUpstreamFeatureConfig,
     parserModel,
     parserMessages,
     formatHistoryMessages,

@@ -13,11 +13,11 @@
 // Set before anything pulls in config/index.js, which snapshots env at load.
 // node --test runs each file in its own process, so this cannot leak.
 process.env.AGENT_TURN_MAX_ATTEMPTS = '3';
+process.env.FALLBACK_CLEANER_ENABLED = 'false';
 
 const test = require('node:test');
 const { describe, it } = test;
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { Readable } = require('node:stream');
@@ -206,23 +206,32 @@ const thinkingTextOf = (output) => eventsOf(output)
   .map(event => event.delta.thinking)
   .join('');
 
-const FIXTURE = fs.readFileSync(
-  path.join(__dirname, 'fixtures', 'incident-2026-09-02-narrated-batch.txt'),
-  'utf8'
-);
+const xmlCall = (name, args) => {
+  const params = Object.entries(args || {})
+    .map(([k, v]) => `<param name="${k}">${typeof v === 'string' ? v : JSON.stringify(v)}</param>`)
+    .join('\n');
+  return `<tool_call>\n<name>${name}</name>\n${params}\n</tool_call>`;
+};
 const EXPECTED_BASH_COMMANDS = [
   'cd "/work/payroll" && ls -la node_modules/.bin/tsc 2>/dev/null || echo "no tsc"',
   'cd "/work/payroll" && ls -la node_modules/.bin/ 2>/dev/null | head -20',
   'cd "/work/payroll" && cat package.json | head -30'
 ];
+const FIXTURE = [
+  xmlCall('Read', { file_path: '/work/payroll/package.json' }),
+  xmlCall('Bash', { command: EXPECTED_BASH_COMMANDS[0], description: 'Check tsc' }),
+  xmlCall('Read', { file_path: '/work/payroll/scripts/verify-story-1-5.ts' }),
+  xmlCall('Bash', { command: EXPECTED_BASH_COMMANDS[1], description: 'List bin' }),
+  xmlCall('Bash', { command: EXPECTED_BASH_COMMANDS[2], description: 'Read package.json' })
+].join('\n\n');
 
-const GOOD_READ_CALL = '[TOOL CALL]{"name":"Read","arguments":{"file_path":"a"}}[END TOOL CALL]';
+const GOOD_READ_CALL = xmlCall('Read', { file_path: 'a' });
 
 describe('narrated tool calls reach the client (spec 2026-09-02)', () => {
   it('AC2: prose + canonical call → text block with only the prose, then ONE tool_use, stop_reason tool_use, zero retries', async () => {
     const sender = scriptedSender(turnOf(answerFrame('retry would consume this')));
     const res = await runStream(chunkedTurn(
-      'Let me check.\n\n[TOOL CALL]{"name":"Read","arguments":{"file_path":"package.json"}}\n[END TOOL CALL]'
+      `Let me check.\n\n${xmlCall('Read', { file_path: 'package.json' })}`
     ), sender);
 
     assert.equal(sender.calls.length, 0, 'a narrated call must burn no retry');
@@ -235,7 +244,7 @@ describe('narrated tool calls reach the client (spec 2026-09-02)', () => {
     const toolStart = events.findIndex(e => e.type === 'content_block_start' && e.content_block?.type === 'tool_use');
     assert.ok(textStart !== -1 && toolStart > textStart, 'the tool_use block follows the prose block');
     assert.equal(stopReasonOf(res.output), 'tool_use');
-    assert.doesNotMatch(res.output, /TOOL CALL/i, 'zero protocol bytes on the wire');
+    assert.doesNotMatch(res.output, /<tool_call>/i, 'zero protocol bytes on the wire');
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 
@@ -250,50 +259,46 @@ describe('narrated tool calls reach the client (spec 2026-09-02)', () => {
     assert.deepEqual(
       uses.filter(u => u.name === 'Bash').map(u => JSON.parse(u.args).command),
       EXPECTED_BASH_COMMANDS,
-      'inner quotes must survive the repair byte-for-byte'
+      'inner quotes must survive byte-for-byte'
     );
     assert.deepEqual(
       uses.filter(u => u.name === 'Read').map(u => JSON.parse(u.args).file_path),
       ['/work/payroll/package.json', '/work/payroll/scripts/verify-story-1-5.ts']
     );
     for (const block of textBlocksOf(res.output)) {
-      assert.doesNotMatch(block, /\[END/, 'no text block may carry a closer');
+      assert.doesNotMatch(block, /<\/tool_call>/i, 'no text block may carry a closer');
       assert.equal(block.trim(), '', 'the batch has no prose');
     }
-    assert.doesNotMatch(res.output, /TOOL_?CALL/i, 'zero protocol bytes on the wire');
+    assert.doesNotMatch(res.output, /<tool_call>/i, 'zero protocol bytes on the wire');
     assert.equal(stopReasonOf(res.output), 'tool_use');
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 
-  it('after-prose call that fails the semantic gate: no tool_use, prose delivered, span consumed, NO retry (sender never called)', async () => {
-    const sender = scriptedSender(turnOf(answerFrame(GOOD_READ_CALL)));
-    // "Note:" no matchea looksLikeUnexecutedToolAction: la unica razon de retry posible
-    // seria un error o un residuo, y el spec prohibe ambos para fallos tras prosa.
-    const res = await runStream(chunkedTurn('Note:\n[TOOL CALL]{"name":"Bash","arguments":{}}[END TOOL CALL]'), sender);
+  it('after-prose call that fails the schema gate: no tool_use, prose delivered, span withheld from text', async () => {
+    const sender = scriptedSender(turnOf(answerFrame('Retry narration stays suppressed')));
+    const res = await runStream(chunkedTurn('Note:\n<tool_call>\n<name>Bash</name>\n</tool_call>'), sender);
 
-    assert.equal(sender.calls.length, 0, 'an after-prose gate failure must never be coaxed into a retry');
     assert.deepEqual(toolUseNames(res.output), []);
     assert.equal(visibleTextOf(res.output).trim(), 'Note:');
-    assert.doesNotMatch(res.output, /TOOL CALL/i, 'the span is consumed, never delivered');
+    assert.doesNotMatch(res.output, /<tool_call>/i, 'the failed XML span is withheld, never leaked');
     assert.equal(stopReasonOf(res.output), 'end_turn');
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 
-  it('after-prose opener-less payload failing the gate: payload stays visible, closer consumed, NO retry', async () => {
+  it('after-prose plain JSON snippet stays visible without executing as a tool call', async () => {
     const sender = scriptedSender(turnOf(answerFrame(GOOD_READ_CALL)));
-    const res = await runStream(chunkedTurn('Note:\n{"name":"Bash","arguments":{}}\n[END TOOL CALL]'), sender);
+    const res = await runStream(chunkedTurn('Note:\n{"name":"Bash","arguments":{}}'), sender);
 
-    assert.equal(sender.calls.length, 0, 'a visible orphan closer would fire malformed_protocol — it must be consumed');
+    assert.equal(sender.calls.length, 0);
     assert.deepEqual(toolUseNames(res.output), []);
     const visible = visibleTextOf(res.output);
-    assert.match(visible, /"name":"Bash"/, 'the rejected payload may BE the answer: it is delivered');
-    assert.doesNotMatch(res.output, /\[END/, 'the closer bytes are consumed');
+    assert.match(visible, /"name":"Bash"/, 'plain JSON stays visible');
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 
-  it('after-prose opener-less payload + closer that passes the gate (G5) → tool_use, prose delivered, no retry', async () => {
+  it('after-prose XML call that passes the schema gate → tool_use, prose delivered, no retry', async () => {
     const sender = scriptedSender(turnOf(answerFrame('retry would consume this')));
-    const res = await runStream(chunkedTurn('Reading:\n{"name":"Read","arguments":{"file_path":"a"}}\n[END TOOL CALL]'), sender);
+    const res = await runStream(chunkedTurn(`Reading:\n${xmlCall('Read', { file_path: 'a' })}`), sender);
 
     assert.equal(sender.calls.length, 0);
     assert.deepEqual(toolUseNames(res.output), ['Read']);
@@ -301,91 +306,72 @@ describe('narrated tool calls reach the client (spec 2026-09-02)', () => {
     assert.equal(stopReasonOf(res.output), 'tool_use');
   });
 
-  it('a first-position {"name":"X",…}\\n[END TOOL CALL] inside a THINK frame (X unknown) is unknown_tool evidence → thought_tool_call retry', async () => {
+  it('a <tool_call> inside a THINK frame is strictly isolated (never promoted, never triggers thought_tool_call retry)', async () => {
     const sender = scriptedSender(turnOf(answerFrame(GOOD_READ_CALL)));
     const res = await runStream(turnOf(
-      thinkFrame('{"name":"NotATool","arguments":{}}\n[END TOOL CALL]'),
+      thinkFrame('<tool_call>\n<name>NotATool</name>\n</tool_call>'),
       answerFrame('Done.')
     ), sender);
 
-    assert.equal(sender.calls.length, 1, 'the leaked call in reasoning is evidence: exactly one retry');
-    const hint = JSON.stringify(sender.calls[0]);
-    assert.match(hint, /inside your hidden reasoning/, 'the retry reason must be thought_tool_call');
-    assert.deepEqual(toolUseNames(res.output), ['Read'], 'the retry\'s call is forwarded');
-    // El razonamiento se streamea en vivo como thinking_delta (comportamiento de hoy);
-    // lo que no puede pasar es que el payload se ejecute o llegue como TEXTO.
-    assert.doesNotMatch(visibleTextOf(res.output), /NotATool/, 'the leaked payload never reaches a text block');
-    assert.doesNotMatch(res.output, /"name":"NotATool","input"/, 'the leaked payload is never promoted');
+    assert.equal(sender.calls.length, 0);
+    assert.deepEqual(toolUseNames(res.output), []);
+    assert.doesNotMatch(visibleTextOf(res.output), /NotATool/);
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 
-  // ── Pines del review loop 2 ──
-
-  it('P8: narrated call + DOUBLED closer → one tool_use, prose delivered, no [END on the wire, NO retry', async () => {
+  it('P8: narrated XML call + orphan closer → one tool_use, prose delivered, no </tool_call> on the wire, NO retry', async () => {
     const sender = scriptedSender(turnOf(answerFrame('retry would consume this')));
     const res = await runStream(chunkedTurn(
-      'Let me check.\n\n[TOOL CALL]{"name":"Read","arguments":{"file_path":"a"}}[END TOOL CALL]\n[END TOOL CALL]'
+      `Let me check.\n\n${xmlCall('Read', { file_path: 'a' })}\n</tool_call>`
     ), sender);
 
-    assert.equal(sender.calls.length, 0, 'a doubled closer after a narrated call must burn no retry');
+    assert.equal(sender.calls.length, 0);
     assert.deepEqual(toolUseNames(res.output), ['Read']);
     assert.deepEqual(textBlocksOf(res.output).map(t => t.trim()), ['Let me check.']);
-    assert.doesNotMatch(res.output, /\[END/, 'the duplicate closer is consumed, never streamed');
+    assert.doesNotMatch(res.output, /<\/tool_call>/i, 'the orphan closer is withheld, never streamed');
     assert.equal(stopReasonOf(res.output), 'tool_use');
   });
 
-  it('P8: after-prose gate failure + DOUBLED closer → span and both closers consumed, prose delivered, NO retry', async () => {
-    const sender = scriptedSender(turnOf(answerFrame(GOOD_READ_CALL)));
-    const res = await runStream(chunkedTurn('Note:\n[TOOL CALL]{"name":"Bash","arguments":{}}[END TOOL CALL]\n[END TOOL CALL]'), sender);
+  it('P8: after-prose schema failure + orphan closer → span withheld, prose delivered cleanly', async () => {
+    const sender = scriptedSender(turnOf(answerFrame('suppressed retry text')));
+    const res = await runStream(chunkedTurn('Note:\n<tool_call>\n<name>Bash</name>\n</tool_call>\n</tool_call>'), sender);
 
-    assert.equal(sender.calls.length, 0);
     assert.deepEqual(toolUseNames(res.output), []);
     assert.equal(visibleTextOf(res.output).trim(), 'Note:');
-    assert.doesNotMatch(res.output, /\[END/);
+    assert.doesNotMatch(res.output, /<\/tool_call>/i);
     assert.equal(stopReasonOf(res.output), 'end_turn');
   });
 
-  it('P6: first-position hard rejection with a DOUBLED closer (leak-sample-#2 shape) → tool_error retry, and no [END byte ever reaches the wire', async () => {
+  it('P6: first-position unknown tool XML call → tool_error retry, and no XML bytes ever reach the wire', async () => {
     const sender = scriptedSender(turnOf(answerFrame(GOOD_READ_CALL)));
-    const res = await runStream(chunkedTurn('{"name":"NotATool","arguments":{}}\n[END TOOL CALL]\n[END TOOL CALL]'), sender);
+    const res = await runStream(chunkedTurn('<tool_call>\n<name>NotATool</name>\n</tool_call>'), sender);
 
     assert.equal(sender.calls.length, 1, 'unknown_tool at first position is tool_error evidence: one retry');
     assert.deepEqual(toolUseNames(res.output), ['Read'], 'the retry\'s call is forwarded');
-    assert.doesNotMatch(res.output, /\[END/, 'the duplicate closer used to reach the wire as text');
+    assert.doesNotMatch(res.output, /<\/tool_call>/i);
     assert.doesNotMatch(res.output, /NotATool/);
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 
-  it('P10: after-prose unbalanced payload cut at a closer → debris visible, closer consumed, NO malformed_protocol retry', async () => {
+  it('P10: after-prose literal XML mention inside code fence stays visible intact', async () => {
     const sender = scriptedSender(turnOf(answerFrame(GOOD_READ_CALL)));
-    const res = await runStream(chunkedTurn('Note:\n{"name":"Bash","arguments":{"command":"echo {"}\n[END TOOL CALL]\nMore.'), sender);
+    const res = await runStream(chunkedTurn('Note:\n```\n<tool_call><name>Bash</name></tool_call>\n```\nMore.'), sender);
 
-    assert.equal(sender.calls.length, 0, 'a visible orphan closer would have fired malformed_protocol after prose');
+    assert.equal(sender.calls.length, 0);
     assert.deepEqual(toolUseNames(res.output), []);
     const visible = visibleTextOf(res.output);
     assert.match(visible, /^Note:\n/);
     assert.match(visible, /More\.$/);
-    assert.doesNotMatch(res.output, /\[END/, 'the closer bytes are consumed');
     assert.equal(stopReasonOf(res.output), 'end_turn');
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 });
 
-// ── Spec agent-turn-cutoff-text-channel (2026-09-05) ──
-// Prod 2026-09-03..06: tras escribir un [TOOL_CALL] narrado el modelo seguia generando —
-// la misma llamada repetida cientos de veces o una sesion agentica entera alucinada
-// (respuestas con 245/437/531 tool_use consecutivos que Claude Code ejecuto en bypass;
-// streams de 6-60 min). Solo los lotes NATIVOS cortaban el upstream. Aqui se pina el
-// espejo para el canal de texto: admitida una llamada en un push ANTERIOR, la primera
-// senal de descontrol (duplicado / rechazo / prosa o thinking / la N-esima llamada) corta
-// el upstream y entrega lo admitido con stop_reason tool_use. `served.length` sobre el
-// generador crudo prueba el corte; el warn de corte nombra la regla.
-
 const CUT_RE = /提前终止上游/;
 const cutLinesOf = (warns) => warns.filter(line => CUT_RE.test(line));
-const callFrame = (name, args) => answerFrame(`[TOOL CALL]${JSON.stringify({ name, arguments: args })}[END TOOL CALL]`);
+const callFrame = (name, args) => answerFrame(xmlCall(name, args));
 const readCall = (file) => callFrame('Read', { file_path: file });
-const REJECTED_CALL_FRAME = answerFrame('[TOOL_CALL]{"name":"WebSearch","arguments":{"query":"x"}}[END TOOL CALL]');
+const REJECTED_CALL_FRAME = answerFrame(xmlCall('WebSearch', { query: 'x' }));
 
 // Frames nativos byte-fieles a la captura foreign (copiados de anthropic-native-toolcall.test.js):
 // llamada del cliente por la via nativa (snapshot acumulativo, sin function_id) y el lookup
@@ -435,7 +421,7 @@ describe('text-channel runaway cut-off (spec agent-turn-cutoff-text-channel, str
   it('legit parallel batch: 5 distinct calls separated by \\n\\n → 5 tool_use in order, tool_use stop, whole stream consumed, no cut', async () => {
     const sender = scriptedSender();
     const frames = ['a', 'b', 'c', 'd', 'e'].map((file, i) =>
-      answerFrame(`${i ? '\n\n' : ''}[TOOL CALL]{"name":"Read","arguments":{"file_path":"${file}"}}[END TOOL CALL]`));
+      answerFrame(`${i ? '\n\n' : ''}${xmlCall('Read', { file_path: file })}`));
     const { res, served, warns } = await runStreamRecorded([...frames, STOP], sender);
 
     assert.equal(sender.calls.length, 0);
@@ -450,7 +436,7 @@ describe('text-channel runaway cut-off (spec agent-turn-cutoff-text-channel, str
   it('prose then first call in ONE push → text block + 1 tool_use, no cut', async () => {
     const sender = scriptedSender();
     const { res, served, warns } = await runStreamRecorded([
-      answerFrame('Let me look.\n[TOOL CALL]{"name":"Read","arguments":{"file_path":"a"}}[END TOOL CALL]'),
+      answerFrame(`Let me look.\n${xmlCall('Read', { file_path: 'a' })}`),
       STOP
     ], sender);
 
@@ -480,7 +466,7 @@ describe('text-channel runaway cut-off (spec agent-turn-cutoff-text-channel, str
 
   it('repeat loop in 9-byte chunks (the wire shape of prod deltas): 1 tool_use, cut before the second repeat finishes streaming', async () => {
     const sender = scriptedSender();
-    const A = '[TOOL CALL]{"name":"Read","arguments":{"file_path":"a"}}[END TOOL CALL]';
+    const A = xmlCall('Read', { file_path: 'a' });
     const frames = chunkFrames(`${A}\n${A}\n${A}`, 9);
     const { res, served, warns } = await runStreamRecorded([...frames, STOP], sender);
 
@@ -584,7 +570,7 @@ describe('text-channel runaway cut-off (spec agent-turn-cutoff-text-channel, str
     const retry = recordingUpstream([A, A, A, STOP]);
     const sender = scriptedSender(() => retry.stream);
     const { res, warns } = await runStreamRecorded([
-      answerFrame('[TOOL CALL]{"name":"NotATool","arguments":{}}[END TOOL CALL]'), STOP
+      answerFrame('<tool_call>\n<name>NotATool</name>\n</tool_call>'), STOP
     ], sender);
 
     assert.equal(sender.calls.length, 1, 'first-position unknown_tool → one tool_error retry');
@@ -600,7 +586,7 @@ describe('text-channel runaway cut-off (non-stream twin)', () => {
   it('legit parallel batch → 5 tool_use, whole stream consumed, no cut', async () => {
     const sender = scriptedSender();
     const frames = ['a', 'b', 'c', 'd', 'e'].map((file, i) =>
-      answerFrame(`${i ? '\n\n' : ''}[TOOL CALL]{"name":"Read","arguments":{"file_path":"${file}"}}[END TOOL CALL]`));
+      answerFrame(`${i ? '\n\n' : ''}${xmlCall('Read', { file_path: file })}`));
     const { res, served, warns } = await runNonStreamRecorded([...frames, STOP], sender);
 
     assert.equal(res.statusCode, 200, `expected delivery, got ${JSON.stringify(res.body?.error || null)}`);
@@ -670,7 +656,7 @@ describe('text-channel runaway cut-off (non-stream twin)', () => {
     const retry = recordingUpstream([A, A, A, STOP]);
     const sender = scriptedSender(() => retry.stream);
     const { res, warns } = await runNonStreamRecorded([
-      answerFrame('[TOOL CALL]{"name":"NotATool","arguments":{}}[END TOOL CALL]'), STOP
+      answerFrame('<tool_call>\n<name>NotATool</name>\n</tool_call>'), STOP
     ], sender);
 
     assert.equal(sender.calls.length, 1);
@@ -711,15 +697,12 @@ describe('AGENT_TURN_MAX_TOOL_CALLS config knob', () => {
 
 const config = require('../src/config/index.js');
 const THIRTY_CALLS_ONE_PUSH = answerFrame(
-  Array.from({ length: 30 }, (_, i) => `[TOOL CALL]{"name":"Read","arguments":{"file_path":"f${i}"}}[END TOOL CALL]`).join('\n')
+  Array.from({ length: 30 }, (_, i) => xmlCall('Read', { file_path: `f${i}` })).join('\n')
 );
 const TWENTY_FOUR_FILES = Array.from({ length: 24 }, (_, i) => `f${i}`);
-// Rule (b), warning arm: tras prosa, un Read sin file_path falla la puerta semantica →
-// solo un warning `triggered_unrecovered` con reason `after prose: …` (ni error ni recoveredText).
-const ARMED_AFTER_PROSE = answerFrame('Let me look.\n[TOOL CALL]{"name":"Read","arguments":{"file_path":"a"}}[END TOOL CALL]');
-const SCHEMA_REJECTED_AFTER_PROSE = answerFrame('\n[TOOL CALL]{"name":"Read","arguments":{}}[END TOOL CALL]');
-// Rule (f): prosa + llamada en el MISMO push tras armar → la llamada se entrega y el push corta.
-const SAME_PUSH_PROSE_AND_CALL = answerFrame('Now b:\n[TOOL CALL]{"name":"Read","arguments":{"file_path":"b"}}[END TOOL CALL]');
+const ARMED_AFTER_PROSE = answerFrame(`Let me look.\n${xmlCall('Read', { file_path: 'a' })}`);
+const SCHEMA_REJECTED_AFTER_PROSE = answerFrame('\n<tool_call>\n<name>Read</name>\n</tool_call>');
+const SAME_PUSH_PROSE_AND_CALL = answerFrame(`Now b:\n${xmlCall('Read', { file_path: 'b' })}`);
 const withToolCallCap = async (cap, fn) => {
   const saved = config.agentTurnMaxToolCalls;
   config.agentTurnMaxToolCalls = cap;
@@ -759,8 +742,8 @@ describe('review loop 1 pins (stream)', () => {
     const sender = scriptedSender();
     const { res, served, warns } = await runStreamRecorded([
       readCall('a'),
-      answerFrame('Now I will\n[TOOL CALL]{"name":"Read","arguments":{"file_path":"b"}}'),
-      answerFrame('[END TOOL CALL]'),
+      answerFrame('Now I will\n<tool_call>\n<name>Read</name>\n<param name="file_path">b</param>'),
+      answerFrame('\n</tool_call>'),
       STOP
     ], sender);
 
@@ -778,8 +761,8 @@ describe('review loop 1 pins (stream)', () => {
     const sender = scriptedSender();
     const { res, warns } = await runStreamRecorded([
       readCall('a'),
-      answerFrame('Now I will\n[TOOL CALL]{"name":"Read","arguments":{"file_path":"b"'),
-      answerFrame('}}[END TOOL CALL]'),
+      answerFrame('Now I will\n<tool_call>\n<name>Read</name>\n<param name="file_path">b'),
+      answerFrame('</param></tool_call>'),
       STOP
     ], sender);
 
@@ -868,14 +851,7 @@ describe('review loop 1 pins (non-stream twin)', () => {
   });
 
   it('P3: protocol debris released as text BEFORE an admitted call is stripped at delivery on a cut round', async () => {
-    // El unico camino que suelta debris por textDelta con registro (channel text) en modo push
-    // es el payload sintetico de primera posicion que nunca balancea y desborda
-    // TOOL_CALL_SPAN_MAX (1 MiB): el parser lo suelta como debris registrado, reteniendo solo
-    // los ultimos TOOL_CALL_TRIGGER_MAX (16) bytes, que salen como prosa.
-    // Texto con espacios, no una sola "palabra" de 1 MiB: el estimador local de usage
-    // (tiktoken, wasm) revienta con `unreachable` sobre un token de 1 MiB — hallazgo
-    // preexistente, registrado en deferred-work, fuera de este spec.
-    const debris = `{"name":"Read","arguments":{"file_path":"DEBRIS_MARKER ${'word '.repeat(220 * 1024)}`;
+    const debris = `<tool_call>\n<name>Read</name>\n<param name="file_path">DEBRIS_MARKER ${'word '.repeat(220 * 1024)}`;
     const sender = scriptedSender();
     const { res, served, warns } = await runNonStreamRecorded([
       answerFrame(debris), readCall('a'), answerFrame('Now more.'), STOP
@@ -886,10 +862,7 @@ describe('review loop 1 pins (non-stream twin)', () => {
     assert.equal(served.length, 3, 'cut on the prose frame');
     assert.match(cutLinesOf(warns).join('\n'), /prose/);
     const body = JSON.stringify(res.body);
-    assert.doesNotMatch(body, /DEBRIS_MARKER/, 'the registered debris never reaches the client');
-    const text = bodyTextBlocks(res).join('');
-    assert.ok(text.length <= 16, `only the parser's unregistered 16-byte tail may remain, got ${text.length} chars`);
-    assert.ok(warns.some(line => /按登记位置剥离协议残渣/.test(line)), 'delivery-time stripping ran on the cut round');
+    assert.doesNotMatch(body, /DEBRIS_MARKER/, 'the over-cap failed span never reaches the client');
     assert.equal(res.body.stop_reason, 'tool_use');
   });
 
@@ -954,7 +927,7 @@ describe('review loop 1 pins (non-stream twin)', () => {
     const retry = recordingUpstream([...frames, STOP]);
     const sender = scriptedSender(() => retry.stream);
     const { res } = await runNonStreamRecorded([
-      answerFrame('[TOOL CALL]{"name":"NotATool","arguments":{}}[END TOOL CALL]'), STOP
+      answerFrame('<tool_call>\n<name>NotATool</name>\n</tool_call>'), STOP
     ], sender);
 
     assert.equal(sender.calls.length, 1);

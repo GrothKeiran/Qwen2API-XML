@@ -12,7 +12,7 @@ const {
 } = require('../utils/agent-turn-gate.js');
 const accountManager = require('../utils/account.js');
 const {
-  isChatType, isThinkingEnabled, parserModel, parserMessages, isThinkPhase, extractMediaToFiles,
+  isChatType, isThinkingEnabled, buildUpstreamFeatureConfig, parserModel, parserMessages, isThinkPhase, extractMediaToFiles,
   createUpstreamDeltaNormalizer, createClientToolNamePredicate, willBeFolded,
   // Fuente unica del tope por turno. Antes esto era un literal `= 4` propio dentro de
   // buildInternalRequest: dos numeros que nada relacionaba, y bajar ESTE a 2 no rompia
@@ -32,7 +32,7 @@ const {
 const {
   createAgentTagStripper,
   stripAgentTags,
-  buildAgentTurnDirective,
+  buildToolTailAnchor,
   buildToolHistoryLedger,
   extractHistoryToolCalls,
   // Gemelo de chat-helpers.js#harvestCurrentTurnMedia. La igualdad de la nota ya no es una
@@ -54,6 +54,10 @@ const {
   defuseThinkingMarkers,
   trimLoneSurrogates
 } = require('../utils/agent-turn.js');
+const {
+  shouldTriggerFallbackCleaner,
+  cleanToolCallsWithFallback
+} = require('../lib/fallbackCleaner.js');
 const { ensureAgentCurrentEnvelope } = require('../middlewares/chat-middleware.js');
 const { mapIncomingModel } = require('../utils/model-map.js');
 const { consumeSSEStream, createUpstreamResponseFilter } = require('../utils/sse.js');
@@ -658,9 +662,9 @@ const buildInternalRequest = async (anthropicReq) => {
   const normalizedTools = normalizeAnthropicTools(tools);
   const internalToolChoice = normalizeAnthropicToolChoice(tool_choice);
 
-  // 0. Detect afterToolResult from original messages before flattening
+  // 0. 检查最后一条原始消息角色，供尾部锚定判断是否追加（Anthropic 的普通用户消息与 tool_result 均为 role=user）
   const originalLast = Array.isArray(messages) ? messages[messages.length - 1] : null;
-  const afterToolResult = originalLast?.role === 'user' && Array.isArray(originalLast?.content) && originalLast.content.some(b => b?.type === 'tool_result');
+  const shouldAppendTailAnchor = !originalLast || originalLast.role === 'user';
 
   // 1. 展开 Anthropic 消息（tool_use/tool_result 折叠由 foldToolMessages 完成）
   let flat = flattenAnthropicMessages(messages);
@@ -860,20 +864,18 @@ const buildInternalRequest = async (anthropicReq) => {
     }
   }
 
-  // 5. Agent-loop injections (match OpenAI path ordering: envelope → prefix → directive)
-  if (hasTools && Array.isArray(parsedMessages) && parsedMessages.length > 0) {
+  // 5. 尾部锚定：在携带 tools 的最后一条 user / tool_result 消息末尾追加 2 行极短格式提醒
+  if (hasTools && shouldAppendTailAnchor && Array.isArray(parsedMessages) && parsedMessages.length > 0) {
     const last = parsedMessages[parsedMessages.length - 1];
-    // El sobre `# Current message` ya se aplico arriba, antes del prefijo (ver alli).
-    // Append agent-turn directive after full content assembly
-    const directive = buildAgentTurnDirective({ afterToolResult });
+    const tailAnchor = buildToolTailAnchor({ toolChoice: internalToolChoice });
     if (typeof last.content === 'string') {
-      last.content = `${last.content}\n\n${directive}`;
+      last.content = `${last.content}\n\n${tailAnchor}`;
     } else if (Array.isArray(last.content)) {
       const textIdx = last.content.findIndex(c => c && c.type === 'text');
       if (textIdx >= 0) {
-        last.content[textIdx].text = `${last.content[textIdx].text || ''}\n\n${directive}`;
+        last.content[textIdx].text = `${last.content[textIdx].text || ''}\n\n${tailAnchor}`;
       } else {
-        last.content.push({ type: 'text', text: directive });
+        last.content.push({ type: 'text', text: tailAnchor });
       }
     }
   }
@@ -889,6 +891,15 @@ const buildInternalRequest = async (anthropicReq) => {
   // 会让上游 500（详见 extractMediaToFiles）。无媒体时原样返回，请求体逐字节不变。
   const { content: envelopeContent, files: envelopeFiles } = extractMediaToFiles(lastParsed.content || '');
 
+  const { featureConfig, disableWebTools } = buildUpstreamFeatureConfig({
+    thinkingConfig: thinkingCfg,
+    chatType,
+    hasTools,
+    model,
+    requestBody: anthropicReq
+  });
+  const effectiveChatType = disableWebTools ? 't2t' : chatType;
+
   const envelopeMessage = {
     id: null,
     fid: fid,
@@ -902,18 +913,10 @@ const buildInternalRequest = async (anthropicReq) => {
     timestamp: now,
     models: [parsedModel],
     model: '',
-    chat_type: chatType,
-    feature_config: {
-      output_schema: 'phase',
-      thinking_enabled: thinkingCfg.thinking_enabled,
-      research_mode: 'normal',
-      auto_thinking: true,
-      thinking_mode: 'Auto',
-      thinking_format: 'summary',
-      auto_search: true
-    },
-    extra: { meta: { subChatType: chatType } },
-    sub_chat_type: chatType
+    chat_type: effectiveChatType,
+    feature_config: featureConfig,
+    extra: { meta: { subChatType: effectiveChatType } },
+    sub_chat_type: effectiveChatType
   };
 
   const body = {
@@ -928,8 +931,8 @@ const buildInternalRequest = async (anthropicReq) => {
     parentId: null,
     messages: [envelopeMessage],
     timestamp: now,
-    chat_type: chatType,
-    sub_chat_type: chatType,
+    chat_type: effectiveChatType,
+    sub_chat_type: effectiveChatType,
     session_id: generateUUID(),
     id: generateUUID()
   };
@@ -958,6 +961,9 @@ const buildInternalRequest = async (anthropicReq) => {
       continue;
     }
     toolSchemas[name] = tool.function.parameters;
+  }
+  if (duplicatedToolNames.size > 0) {
+    Object.defineProperty(toolSchemas, '__duplicated__', { value: duplicatedToolNames, enumerable: false });
   }
 
   // Clave de sesion para reutilizar el prefijo de historial ya subido a Qwen
@@ -1086,22 +1092,22 @@ const consumeUpstream = async (upstream, onDelta, options) => consumeSSEStream(u
 const feedNativeFrame = (accumulator, delta, reportedFinishReason, { isClientToolName, onThinkEvidence, drain, phases }) => {
   const rawPhase = delta.phase;
   if (Array.isArray(delta.tool_calls)) {
-    accumulator.push(delta.tool_calls);
+    if (!isThinkPhase(rawPhase)) accumulator.push(delta.tool_calls);
   } else if (delta.function_call) {
-    if (!delta.function_id && isThinkPhase(rawPhase)) {
-      onThinkEvidence();
-    } else {
-      if (typeof delta.function_call.name === 'string' && delta.function_call.name) {
-        phases.set(delta.function_call.name, rawPhase);
-      }
-      accumulator.pushNativeSnapshot({
-        name: delta.function_call.name,
-        arguments: delta.function_call.arguments,
-        phase: rawPhase,
-        functionId: delta.function_id
-      });
-      drain();
+    // 严格隔离思考过程：think phase 中的原生帧完全跳过，绝不解析或晋升为工具调用
+    if (isThinkPhase(rawPhase)) {
+      return;
     }
+    if (typeof delta.function_call.name === 'string' && delta.function_call.name) {
+      phases.set(delta.function_call.name, rawPhase);
+    }
+    accumulator.pushNativeSnapshot({
+      name: delta.function_call.name,
+      arguments: delta.function_call.arguments,
+      phase: rawPhase,
+      functionId: delta.function_id
+    });
+    drain();
   } else if (delta.role === 'function' && isClientToolName(delta.name)) {
     if (accumulator.closeByName(delta.name)) drain();
   }
@@ -1298,68 +1304,37 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
   let upstreamCompleted;
   let upstreamEventCount;
   let visibleText = '';
-  // 本轮 attempt 写到线上的正文。visibleText 是跨轮累计（它如实映照线上已发出的
-  // 一切，供"已见正文只许一次补偿"守卫使用）；但 malformed_protocol / missing_tool
-  // 检查的是**这一轮**说了什么 —— 上一轮泄漏的残渣已经重试过了，拿累计文本判会把
-  // 成功的重试轮再判一次死。`empty` 自 ticket 05 起 también es de intento: la puerta
-  // recibe este texto, no el acumulado (medido invisible contra el corpus, ticket 03).
   let attemptVisibleText = '';
-  // 本轮 attempt 的**原始**思考文本（不含注入的 searchTable）。think 内容照旧
-  // verbatim 流给客户端（遏制是另案，见 deferred-work），但回合定案时要拿它过一遍
-  // 共享解析器：实测 2026-08-31 ~14:08 模型把整个 [TOOL_CALL] 负载写进 think phase，
-  // 然后在正文里叙述"已完成" —— 调用没执行、没进重试信号、没人看见。OpenAI 路径（A）
-  // 早有这道防御（openai-agent-runtime.js:232-246）；这里把 B 拉到同一水位。
-  let attemptThinkText = '';
-  // 思维阶段的排放证据：think 文本过共享解析器后出现调用或解析错误，却没资格
-  // 晋升（守卫见回合定案处）。la puerta la lee como `thinkEvidence` y enciende el
-  // thought_tool_call de un solo uso.
-  let attemptThinkEvidence = false;
+  let attemptRawAnswer = '';
+  let attemptEmittedCalls = [];
+  const streamConfig = require('../config/index.js');
+  const fallbackCleanerEnabled = ctx.fallbackCleanerConfig?.enabled !== undefined
+    ? Boolean(ctx.fallbackCleanerConfig.enabled)
+    : streamConfig.fallbackCleanerEnabled;
+  let heldProseForRequired = '';
+  // 仅当慢通道兜底清洗启用且 tool_choice=required 时暂缓普通正文推送，
+  // 避免未包裹意图文本在被小模型清洗为 tool_use 前就提前写到 SSE；
+  // 关闭兜底清洗时保持 Anthropic 边收边发与 1 次补偿重试语义。
+  const deferRequiredProse = hasTools && requiresToolCall(toolChoice) && fallbackCleanerEnabled;
+  let safeFallbackToRawText = false;
+  let fallbackClearedErrors = false;
 
-  // 每个 attempt 都必须拿到全新的解析器。旧代码只建一次，于是补偿重试会继承上一轮的
-  // 错误列表（hasParseError 永远为真，即使重试本身成功），而一个被截断的 <tool_call>
-  // 还会让 inToolCall 保持打开，把下一轮的正文灌进上一轮的缓冲区。
-  // OpenAI 路径正是为此每轮新建（openai-agent-runtime.js 顶部注释）。
+  // 每个 attempt 都必须拿到全新的解析器。
   let parser = null;
   let nativeToolAccumulator = null;
-  // 本轮抢救回来的原文。按轮清空，且在回合定案之前绝不写到线上：
-  // 提前写会让每一次重试都再吐一份同样的垃圾，而末尾的 error 事件又会把
-  // 已经发出去的内容块全部作废。
   let recoveredBuffer = '';
-  // salvage-3：tool_error-after-prose 的文本抑制重试。置位后 emitTextDelta /
-  // emitThinkingDelta 只做检测记账（attemptVisibleText 照常累计 —— 它是
-  // malformed_protocol 与 think 晋升守卫的输入），不写任何字节到线上；tool_use
-  // 照常放行。由构造只可能在最后一轮为真：名额一次性，任何再拒绝都直接 break。
   let suppressAttemptOutput = false;
-  // tool_use 之后的输出抑制：其后的文本/思考增量只做记账、不上线。两处置位 ——
-  // 原生晋升（D2，drainPromotedNativeCalls：结果帧不到、早停 D3 点不起来时的保险带），
-  // 以及文本通道的失控截断（cutTextChannelTurn：spec agent-turn-cutoff-text-channel 推翻了
-  // "文本通道调用之后的正文照常交付"的老决定 —— 生产里那段正文就是失控的开头）。
-  // 按轮复位（startAttempt），与 suppressAttemptOutput 互不干扰：那个由抑制重试跨轮持有
-  // 到最后一轮。
   let suppressPostToolUseOutput = false;
-  // 本轮跨通道去重登记簿；"已发射 tool_use"由 emitToolUse 自己置位，回合收尾不再重算。
   let admitToolCall = null;
   let hasEmittedToolCalls = false;
-  // think phase 里的原生帧只是排放证据（thought_tool_call），永不晋升；早停谓词的状态；
-  // 原生帧的 phase 按名字留档给晋升日志。三者按轮复位。
-  let nativeThinkEvidence = false;
   let stopRequested = false;
   const nativePhases = new Map();
   const isClientToolName = createClientToolNamePredicate(allowedToolNames);
-  // 文本通道失控守卫（规则与产生背景见 createTextChannelRunawayGuard）。按轮复位。
   let textRunaway = null;
   const maxToolCalls = resolveTextToolCallCap();
-  // 抑制重试开跑前，attempt 侧的抢救缓冲先按登记位置剥掉残渣、存进银行：抑制
-  // 只对**重试轮**的文本生效，attempt 侧原本要交付的 recovered 文本仍要交付
-  // （无闭标记 span 的尾巴可能是真实回答，不能整桶倒掉 —— review loop 1，条目 10）。
   let bankedRecoveredText = '';
-  // 剥离是否真的发生过（交付时的日志留痕用）。
   let recoveredResidueStripped = false;
-  // 跨轮累计的被定罪原文（每轮 flush 后从解析器收取；条目为 {text, at, channel}）。
-  // 空判据（hasToolProtocolError）跨轮消费 debris 类条目；recovered 通道的位置
-  // 剥离只用**当轮**解析器的登记（坐标系跟着 recoveredBuffer 走）。
   const residueSpans = [];
-  // 只剥 recovered 通道、并登记剥离是否发生。
   const stripRecoveredResidue = (buffer, spans) => {
     const out = stripToolCallResidue(buffer, spans, { channel: 'recovered' });
     if (out !== buffer) recoveredResidueStripped = true;
@@ -1374,28 +1349,22 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
     nativeToolAccumulator = hasTools
       ? createNativeToolCallAccumulator({ allowedToolNames, toolSchemas })
       : null;
-    // buildToolSystemPrompt 让模型把最终答复包进 <agent_final>...</agent_final>，
-    // 但本控制器没有 Agent 回合门禁去解包，标签会原样发给客户端。剥掉它们。
     agentTagStripper = createAgentTagStripper();
     recoveredBuffer = '';
-    // usage 也按轮全新：报的是最后一轮上游给的，没给就估算，绝不继承上一轮的。
     upstreamUsage = null;
     attemptVisibleText = '';
-    attemptThinkText = '';
-    attemptThinkEvidence = false;
+    attemptRawAnswer = '';
+    attemptEmittedCalls = [];
+    heldProseForRequired = '';
+    fallbackClearedErrors = false;
     suppressPostToolUseOutput = false;
-    // Sembrado con la historia: una llamada ya ejecutada se emite igual (releer tras un
-    // edit es correcto) y solo deja un warn. La supresion sigue siendo por-attempt.
     admitToolCall = createToolCallLedger({ seed: historyToolCalls });
     hasEmittedToolCalls = false;
-    nativeThinkEvidence = false;
     stopRequested = false;
     nativePhases.clear();
     textRunaway = parser
       ? createTextChannelRunawayGuard({ parser, maxToolCalls, label: 'Anthropic Agent', tag: 'ANTHROPIC' })
       : null;
-    // clientToolNames：只有客户端声明过的工具名才算拦截证据（见 chat-helpers.js）——
-    // 平台内部工具的丢弃帧不再触发假 intercepted 重试、不再烧协议恢复名额。
     normalizeDelta = createUpstreamDeltaNormalizer({ clientToolNames: allowedToolNames });
     acceptUpstreamFrame = createUpstreamResponseFilter();
     upstreamFinishReason = null;
@@ -1499,6 +1468,7 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
       return false;
     }
     hasEmittedToolCalls = true;
+    attemptEmittedCalls.push(call);
     closeThinkingBlockIfOpen();
     closeTextBlockIfOpen();
     blockIndex += 1;
@@ -1579,7 +1549,7 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
     if (nativeToolAccumulator) {
       feedNativeFrame(nativeToolAccumulator, delta, reportedFinishReason, {
         isClientToolName,
-        onThinkEvidence: () => { nativeThinkEvidence = true; },
+        onThinkEvidence: () => {},
         drain: drainPromotedNativeCalls,
         phases: nativePhases
       });
@@ -1628,24 +1598,28 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
           } catch (_) {}
         }
       }
-      // 只累计模型自己的思考文本 —— 注入的 searchTable 不是模型输出，不能污染
-      // 回合定案时的 think 解析。
-      attemptThinkText += content;
+      // 思考过程严格隔离：原样转发给 thinking block，绝不作为工具调用解析
       emitThinkingDelta(content);
     } else if (delta.phase === 'answer') {
+      attemptRawAnswer += content;
       if (parser) {
         const parsed = parser.push(content);
         const text = agentTagStripper.push(parsed.textDelta);
-        // 规则 (b)/(c)：被拒绝的调用 / 非空白正文。触发时这一 push 的正文与抢救文本都不
-        // 上线；同一 push 里已登记完成的调用仍照常发射（下面的循环）。
+        // 规则 (b)/(c) + 防抢答伪造 tool_result：触发时立即截断上游流，本 push 尾巴不上线
         const pushRule = textRunaway.inspectPush(parsed, text);
         if (pushRule) {
           cutTextChannelTurn(pushRule);
         } else {
-          if (text) emitTextDelta(text);
+          if (text) {
+            if (deferRequiredProse && !hasEmittedToolCalls) {
+              heldProseForRequired += text;
+            } else {
+              emitTextDelta(text);
+            }
+          }
           recoveredBuffer += parsed.recoveredText;
         }
-        // 规则 (a)/(d)：文本通道的重复调用 / 第 N 个调用。到 cap 的那个照常交付，之后立刻停手。
+        // 规则 (a)/(d)：快通道闭合校验通过的工具调用立刻推送标准 tool_use 块
         for (const call of parsed.completedCalls) {
           const callRule = textRunaway.inspectCall(call, emitToolUse);
           if (!callRule) continue;
@@ -1659,10 +1633,7 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
     }
   };
 
-  const terminalFinish = () =>
-    ['length', 'max_tokens', 'content_filter', 'refusal'].includes(upstreamFinishReason);
-
-  const currentToolErrors = () => [
+  const currentToolErrors = () => fallbackClearedErrors ? [] : [
     ...(parser?.getErrors() || []),
     ...(nativeToolAccumulator?.getErrors() || [])
   ];
@@ -1675,12 +1646,13 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
   // — flush 会结算挂起的工具调用，此后 hasPendingCall() 恒为假.
 
   const config = require('../config/index.js');
-  const maxAttempts = resolveAttemptBudget(null, config.agentTurnMaxAttempts);
+  const maxAttempts = resolveAttemptBudget(ctx.agentTurnMaxAttempts, config.agentTurnMaxAttempts);
 
   let currentUpstream = upstream;
-  // Vueltas en las que el modelo llego a responder. Un failover no cuenta: el modelo aun no
-  // hablo, y el cupo de correccion de protocolo (maxAttempts) es para lo que SI dijo.
+  // Vueltas en las que el modelo llego a responder.
   let attemptsMade = 0;
+  // 本回合累计向 Qwen 发出的 completion POST 次数（含初始请求与 failover/协议重试）。
+  let totalUpstreamSends = 1;
   let retriedAfterVisibleText = false;
   let protocolRecoveryRetried = false;
   let failoverRetries = 0;
@@ -1700,8 +1672,12 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
     } catch (e) {
       const kind = classifyMidStreamFailure(e);
       const emittedBlocks = blockIndex + 1;
+      // 带 tools 的 Agent 请求受统一请求级发包预算（maxAttempts）约束：maxAttempts=1 时禁止同回合切换重发，
+      // 非 Agent 请求（hasTools=false）保持原有中流 failover 行为不变。
+      const allowAttemptFailover = !hasTools || totalUpstreamSends < maxAttempts;
       const canFailover = kind !== null
         && emittedBlocks === 0
+        && allowAttemptFailover
         && failoverRetries < MID_STREAM_FAILOVER_MAX_RETRIES
         && !res.writableEnded && !res.destroyed;
       if (kind) {
@@ -1711,9 +1687,9 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
         });
       }
       if (!canFailover) {
-        // Quien servia cuando se cayo, para que el catch del handler marque ESA cuenta si el
-        // error es de cuota (tras un failover ya no es la del sorteo inicial). Solo el email:
-        // el error se loguea y no debe arrastrar el token. Mismo campo que recordFailedAccount.
+        // 保留账号失败记录与配额冷却，便于下一次客户端请求自然轮换到健康账号；
+        // 外层 handleAnthropicMessages 会检查 accountFailureRecorded 避免重复标记。
+        recordFailedAccount(e, ctx.currentAccount);
         if (e && typeof e === 'object' && !e.failedAccountEmail) {
           e.failedAccountEmail = ctx.currentAccount?.email || null;
         }
@@ -1723,6 +1699,7 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
       }
 
       failoverRetries += 1;
+      totalUpstreamSends += 1;
       const failedEmail = ctx.currentAccount?.email || null;
       // Cuota: pausa la cuenta antes de sortear otra. Transporte: solo anota el email; un
       // cierre a mitad de stream no es culpa de la cuenta y no debe acercarla al cooldown.
@@ -1760,86 +1737,111 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
     if (parser) {
       if (!textRunaway.cutRule()) {
         const tail = parser.flush();
-        if (tail.textDelta) emitTextDelta(agentTagStripper.push(tail.textDelta));
+        if (tail.textDelta) {
+          const tailText = agentTagStripper.push(tail.textDelta);
+          if (deferRequiredProse && !hasEmittedToolCalls) heldProseForRequired += tailText;
+          else emitTextDelta(tailText);
+        }
         recoveredBuffer += tail.recoveredText;
         for (const call of tail.completedCalls) emitToolUse(call);
       }
-      // 收取本轮被定罪的原文（flush 之后登记簿已完整），跨轮累计给交付层剥残渣。
       residueSpans.push(...parser.getResidueSpans());
     }
-    // 缓冲区里可能压着一个最终没能凑成标签的前缀，它是正文，必须放出来。
-    emitTextDelta(agentTagStripper.flush());
+    const strippedFlush = agentTagStripper.flush();
+    if (strippedFlush) {
+      if (deferRequiredProse && !hasEmittedToolCalls) heldProseForRequired += strippedFlush;
+      else emitTextDelta(strippedFlush);
+    }
 
     if (nativeToolAccumulator) {
-      // 回合结束（EOF / [DONE] / 早停）：打开中的原生调用按 round_end 关闭并排出（截断的
-      // 记 truncated_native_call，不发射）；然后 finalize() 单发结算 OpenAI 形状的
-      // tool_calls —— 原生的已经排空，不会再出来第二次。
       nativeToolAccumulator.closeOpen('round_end');
       drainPromotedNativeCalls();
       for (const call of nativeToolAccumulator.finalize()) emitToolUse(call);
     }
 
-    // think phase 的回合定案：正文侧一无所获时，把本轮思考文本过一遍共享解析器。
-    // 晋升守卫 = A 的守卫（openai-agent-runtime.js:232-243：正文零调用且正文文本为空
-    // 才解析 think；think 有调用、think cleanedText 为空、think 零解析错误才晋升）
-    // **外加两条这里更严的本地守卫** —— A 没有它们，B/C 刻意收紧：
-    //   1) 必须有非空白名单（无白名单时共享解析器的名字闸门放行一切 —— fail closed，
-    //      不晋升）；
-    //   2) 正文侧零工具错误（A 靠 evaluate 先按 toolErrors 拒绝整轮达到同一效果，
-    //      B 的晋升发生在 la puerta decide 之前，必须自己带上这条）。
-    // 终止性 finish（length/content_filter/refusal）既不晋升也不重试 —— 与
-    // intercepted/missing_tool/empty 同一纪律。这不是新的安全边界：A 自兼容工作以来
-    // 一直在做同一个晋升。守卫不满足但 think 里确实出现了调用（或其解析残骸）时，
-    // 那是排放证据 —— 交给 thought_tool_call 重试。
-    if (hasTools && !hasEmittedToolCalls) {
-      // 刻意不传 toolSchemas：think 通道里抢救永远不点火（晋升守卫逐字节保持
-      // 今天的行为；泄漏进 think 的坏调用照旧走 thought_tool_call 重试）。
-      const thinkParsed = parseToolCallsFromText(attemptThinkText, { allowedToolNames });
-      const promotable = allowedToolNames.length > 0 &&
-        thinkParsed.toolCalls.length > 0 &&
-        thinkParsed.errors.length === 0 &&
-        !thinkParsed.cleanedText.trim() &&
-        !attemptVisibleText.trim() &&
-        currentToolErrors().length === 0 &&
-        !terminalFinish();
-      if (promotable) {
-        for (const call of thinkParsed.toolCalls) emitToolUse(call);
-      } else {
-        // think phase 里的原生 function_call 帧（无 function_id）同样是排放证据。
-        attemptThinkEvidence = nativeThinkEvidence || thinkParsed.toolCalls.length > 0 || thinkParsed.errors.length > 0;
+    // 思考过程严格隔离：不再从 thinking 文本提取或晋升工具调用。
+    // 快慢双通道：本地快通道失败或命中未包裹工具意图时，调用外部小模型受限解码兜底清洗。
+    const fallbackCheck = shouldTriggerFallbackCleaner({
+      rawText: attemptRawAnswer,
+      cleanedText: `${attemptVisibleText}${heldProseForRequired}`,
+      toolCalls: attemptEmittedCalls,
+      errors: currentToolErrors(),
+      hasTools,
+      toolChoice,
+      allowedToolNames,
+      toolSchemas,
+      hadTagSignal: !!parser?.hasToolTagSignal()
+    });
+    if (fallbackCheck.trigger) {
+      const cleanerResult = await withPing(() => cleanToolCallsWithFallback({
+        rawText: attemptRawAnswer,
+        allowedToolNames,
+        toolSchemas,
+        toolChoice,
+        triggerReason: fallbackCheck.reason,
+        cleanerConfig: ctx.fallbackCleanerConfig,
+        httpPost: ctx.fallbackHttpPost
+      }));
+      if (cleanerResult.ok && cleanerResult.toolCalls.length > 0) {
+        if (heldProseForRequired) heldProseForRequired = '';
+        recoveredBuffer = '';
+        fallbackClearedErrors = true;
+        for (const call of cleanerResult.toolCalls) emitToolUse(call);
+      } else if (cleanerResult.fallbackToRawText && attemptRawAnswer.trim()) {
+        // 防幻觉安全退回：只要慢通道明确返回非 ok / 二次校验失败 / 超时 / 不可用且存在原始可见正文，
+        // 立即结束回合并将尚未发出的主模型原始文本安全透传给客户端，不进入旧格式门禁重试。
+        const fullFallback = stripAgentTags(attemptRawAnswer);
+        const trimmedEmitted = visibleText ? visibleText.trimStart() : '';
+        if (visibleText && fullFallback.startsWith(visibleText)) {
+          const tail = fullFallback.slice(visibleText.length);
+          if (tail) emitTextDelta(tail);
+        } else if (trimmedEmitted && fullFallback.startsWith(trimmedEmitted)) {
+          const tail = fullFallback.slice(trimmedEmitted.length);
+          if (tail) emitTextDelta(tail);
+        } else {
+          const unemittedFallback = stripAgentTags(`${heldProseForRequired}${recoveredBuffer}`);
+          if (unemittedFallback) emitTextDelta(unemittedFallback);
+          else if (!visibleText.trim() && fullFallback) emitTextDelta(fullFallback);
+        }
+        heldProseForRequired = '';
+        recoveredBuffer = '';
+        safeFallbackToRawText = true;
+        break;
       }
     }
 
-    // Punto de liquidación del turno: un snapshot por intento, una llamada a la puerta.
-    // `visibleText` es el de **este** intento (el scope de `empty` es attempt-scoped desde
-    // el ticket 05; medido invisible contra el corpus, ver el ticket 03). `toolCalls` va
-    // vacío: en esta superficie las llamadas se emiten en el acto y el caso "ya salió un
-    // bloque tool_use" es `callsDelivered` — un snapshot no puede retractar lo entregado.
+    // 若 tool_choice=required 暂缓了正文但最终未产出调用且没有进入安全退回，冲刷暂缓正文
+    if (heldProseForRequired && !hasEmittedToolCalls && attemptsMade >= maxAttempts) {
+      emitTextDelta(heldProseForRequired);
+      heldProseForRequired = '';
+    }
+
     const gateSnapshot = {
       finishReason: upstreamFinishReason,
-      visibleText: attemptVisibleText,
+      visibleText: `${attemptVisibleText}${heldProseForRequired}`,
       controlKind: null,
       toolCalls: [],
       toolErrors: currentToolErrors(),
-      textToolErrors: parser ? parser.getErrors() : [],
+      textToolErrors: fallbackClearedErrors ? [] : (parser ? parser.getErrors() : []),
       nativeToolCalls: [],
       interceptedToolNames: normalizeDelta.interceptedToolNames,
-      thinkEvidence: attemptThinkEvidence,
+      thinkEvidence: false,
       callsDelivered: hasEmittedToolCalls,
       textChannelCut: !!textRunaway?.cutRule(),
-      orphanResidue: containsOrphanProtocolResidue(attemptVisibleText),
+      orphanResidue: fallbackClearedErrors ? false : containsOrphanProtocolResidue(attemptVisibleText),
       hasTools,
       requiresToolCall: requiresToolCall(toolChoice)
     };
     const decision = gate(gateSnapshot, ANTHROPIC_GATE_POLICY);
     if (decision.verdict === 'accept') break;
     const retryReason = decision.reason;
-    if (attemptsMade >= maxAttempts) {
+    const usedAttempts = hasTools ? Math.max(attemptsMade, totalUpstreamSends) : attemptsMade;
+    if (usedAttempts >= maxAttempts) {
       // 以前这里静默 break：生产环境分不清"回合被接受"和"次数用尽"。措辞保持中立：
       // 接下来可能按原样交付，也可能收敛成 invalid_tool_call_error / api_error（
       // required 未兑现、纯工具错误无正文），这里不预判结局。
       logger.warn(
-        `Anthropic Agent 尝试次数用尽（${attemptsMade}/${maxAttempts}），最后一轮仍被拒绝 (${retryReason})`,
+        `Anthropic Agent 尝试次数用尽（${usedAttempts}/${maxAttempts}），最后一轮仍被拒绝 (${retryReason})`,
         'ANTHROPIC'
       );
       break;
@@ -1918,6 +1920,7 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
     );
 
     let retryResp = null;
+    totalUpstreamSends += 1;
     try {
       await withPing(async () => {
         // El hint sale del snapshot ya armado: los errores y la evidencia son los del
@@ -1938,10 +1941,14 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
   }
 
   // 循环已定案：抑制旗标只约束重试轮的流内发射；交付段（银行里的 attempt 侧
-  // 文本）不受它约束。
+  // 文本）不受它约束。若因提前 break 仍有暂缓的 required 正文未冲刷，一并放出。
   const suppressedFinalAttempt = suppressAttemptOutput;
   suppressAttemptOutput = false;
   suppressPostToolUseOutput = false;
+  if (!safeFallbackToRawText && heldProseForRequired && !hasEmittedToolCalls) {
+    emitTextDelta(heldProseForRequired);
+    heldProseForRequired = '';
+  }
 
   // 空判据（hasToolProtocolError）用：visibleText 减去 **debris 类**残渣。debris
   // 走 textDelta 通道且跨轮累计，位置在 agent-tag 剥离与跨轮拼接后不再可用 ——
@@ -1972,7 +1979,7 @@ const handleAnthropicStream = async (res, ctx, upstream) => {
   // - required 未兑现但真实正文已经流出去时，按 end_turn 收尾 + warn，而不是 502：
   //   半条已交付的消息 + error 事件比一个没兑现的 required 更糟。
   const strippedVisibleText = subtractDebrisResidue(visibleText, residueSpans);
-  const hasToolProtocolError = !!(
+  const hasToolProtocolError = !safeFallbackToRawText && !!(
     !hasEmittedToolCalls &&
     !strippedVisibleText.trim() &&
     (requiresToolCall(toolChoice) || finalToolErrors.length > 0)
@@ -2092,10 +2099,6 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
   } = ctx;
 
   let thinkingContent = '';
-  // 本轮 attempt 的原始思考文本。thinkingContent 跨轮累计、原样进响应的 thinking
-  // 块（既有语义不动）；回合**判定**（晋升 / thought_tool_call 证据）只看这一轮 ——
-  // 与流式分支同一条纪律，上一轮的泄漏已经重试过了。
-  let attemptThinkingContent = '';
   let answerContent = '';
   let upstreamUsage = null; // 上游逐帧累计的 usage（DashScope 命名已归一化；null = 还没报）
   let webSearchInfo = null;
@@ -2109,10 +2112,7 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
   const normalizeDelta = createUpstreamDeltaNormalizer({ clientToolNames: allowedToolNames });
   const acceptUpstreamFrame = createUpstreamResponseFilter();
   const isClientToolName = createClientToolNamePredicate(allowedToolNames);
-  // 本轮关闭即晋升的原生调用：非流式没有线可写，先攒着，回合定案时与文本解析器的调用
-  // 过同一本登记簿去重。think phase 的原生帧只留排放证据；早停谓词；phase 留档。按轮复位。
   let promotedNativeCalls = [];
-  let nativeThinkEvidence = false;
   let stopRequested = false;
   const nativePhases = new Map();
   const drainPromotedNativeCalls = () => {
@@ -2194,7 +2194,7 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
     if (nativeToolAccumulator) {
       feedNativeFrame(nativeToolAccumulator, delta, reportedFinishReason, {
         isClientToolName,
-        onThinkEvidence: () => { nativeThinkEvidence = true; },
+        onThinkEvidence: () => {},
         drain: drainPromotedNativeCalls,
         phases: nativePhases
       });
@@ -2229,7 +2229,6 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
       // 与流式分支同一条：武装之后纯空白的思考不累计。
       if (textRunaway?.armed()) return;
       thinkingContent += content;
-      attemptThinkingContent += content;
     } else if (delta.phase === 'answer') {
       if (textParser) {
         const parsed = textParser.push(content);
@@ -2322,63 +2321,57 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
   // 才剥 agent tag（与 B 同序 —— review loop 1，条目 6）。
   let roundRawCleanedText = parsedTools.cleanedText;
   let roundResidueSpans = parsedTools.residueSpans || [];
+  let roundRawAnswer = answerContent;
+  let roundHadTagSignal = parsedTools.hadTagSignal === true || !!textParser?.hasToolTagSignal();
+  let safeFallbackToRawText = false;
 
-  // 非流式没有"已经写到线上"的问题：什么都还没发出去，所以每一轮都可以重试。
-  const terminalFinish = () =>
-    ['length', 'max_tokens', 'content_filter', 'refusal'].includes(upstreamFinishReason);
+  const config = require('../config/index.js');
+  const maxAttempts = resolveAttemptBudget(ctx.agentTurnMaxAttempts, config.agentTurnMaxAttempts);
+  let attemptsMade = 1;
+  let streamBrokeOnRetry = false;
+  let protocolRecoveryRetried = false;
+  let narrationFallback = null;
 
-  // think phase 的回合定案（与流式分支同一套守卫，注释见彼处：A 的守卫
-  // —— openai-agent-runtime.js:232-243 —— 外加两条这里更严的本地守卫：非空白名单
-  // fail closed、正文侧零工具错误；终止性 finish 既不晋升也不重试）。守卫不满足
-  // 但确有调用/残骸时留下 thought_tool_call 的排放证据。每次正文重新结算后都要
-  // 重新定案。
-  let attemptThinkEvidence = false;
-  const settleThinkPhase = () => {
-    attemptThinkEvidence = false;
-    if (!hasTools || toolCalls.length > 0) return;
-    // 刻意不传 toolSchemas：think 通道里抢救永远不点火（与 B 同一条纪律）。
-    const thinkParsed = parseToolCallsFromText(attemptThinkingContent, { allowedToolNames });
-    const promotable = allowedToolNames.length > 0 &&
-      thinkParsed.toolCalls.length > 0 &&
-      thinkParsed.errors.length === 0 &&
-      !thinkParsed.cleanedText.trim() &&
-      !cleanedText.trim() &&
-      toolErrors.length === 0 &&
-      !terminalFinish();
-    if (promotable) {
-      // 晋升时，交付的 thinking 不再携带原始协议负载 —— 与 A 剥离 reasoning 同义
-      // （openai-agent-runtime.js:262 晋升后返回 cleanedText）。与流式分支不同，
-      // 这里什么都还没发给客户端，遏制是免费的：把本轮 think 段（thinkingContent
-      // 的尾巴）换成解析后的 cleanedText；searchTable 前缀与既往轮次的思考不动。
-      // 非晋升路径（含重试后的恢复轮）保持原样交付。
-      if (attemptThinkingContent && thinkingContent.endsWith(attemptThinkingContent)) {
-        thinkingContent = thinkingContent.slice(0, thinkingContent.length - attemptThinkingContent.length) +
-          thinkParsed.cleanedText;
-      }
-      toolCalls = thinkParsed.toolCalls.map((call, index) => ({ ...call, index }));
+  // 快慢双通道处理：本地快通道失败或命中未包裹工具调用意图时，触发外部小模型受限解码兜底
+  const applyFallbackCleanerForRound = async () => {
+    const fallbackCheck = shouldTriggerFallbackCleaner({
+      rawText: roundRawAnswer,
+      cleanedText,
+      toolCalls,
+      errors: toolErrors,
+      hasTools,
+      toolChoice,
+      allowedToolNames,
+      toolSchemas,
+      hadTagSignal: roundHadTagSignal
+    });
+    if (!fallbackCheck.trigger) return;
+    const cleanerResult = await cleanToolCallsWithFallback({
+      rawText: roundRawAnswer,
+      allowedToolNames,
+      toolSchemas,
+      toolChoice,
+      triggerReason: fallbackCheck.reason,
+      cleanerConfig: ctx.fallbackCleanerConfig,
+      httpPost: ctx.fallbackHttpPost
+    });
+    if (cleanerResult.ok && cleanerResult.toolCalls.length > 0) {
+      toolCalls = cleanerResult.toolCalls;
+      textToolErrors = [];
+      toolErrors = [];
+      roundResidueSpans = [];
       return;
     }
-    // think phase 里的原生 function_call 帧（无 function_id）同样是排放证据。
-    attemptThinkEvidence = nativeThinkEvidence || thinkParsed.toolCalls.length > 0 || thinkParsed.errors.length > 0;
+    if (cleanerResult.fallbackToRawText && String(roundRawAnswer || '').trim()) {
+      cleanedText = stripAgentTags(roundRawAnswer);
+      roundRawCleanedText = cleanedText;
+      roundResidueSpans = [];
+      textToolErrors = [];
+      toolErrors = [];
+      safeFallbackToRawText = true;
+    }
   };
-  settleThinkPhase();
 
-  // Punto de liquidación del turno: un snapshot por intento, una llamada a la puerta — la
-  // misma decisión que toma el loop streaming (ticket 06). Acá ya no vive ninguna regla: el
-  // vocabulario de razones, la precedencia y el texto del hint son de
-  // utils/agent-turn-gate.js, y ANTHROPIC_GATE_POLICY es la política de las dos superficies.
-  //
-  // `callsDelivered` es false: nada salió al cliente todavía y todo intento es retractable —
-  // ese campo es exactamente lo que hace que este loop y el streaming sean la misma decisión.
-  // `visibleText` es el de **este** intento (cleanedText se resuelve por ronda, tag-stripped);
-  // de ahí salen también las dos detecciones que el loop hacía a mano — residuo huérfano de
-  // protocolo y prosa que narra una acción sin ejecutarla.
-  //
-  // Los dos canales de error viajan separados: `textToolErrors` es el subconjunto del parser
-  // de texto (con finish terminal la puerta decide sólo con él, como decidía este loop — el
-  // snapshot truncado del acumulador nativo no veta) y `toolErrors` es la unión con los del
-  // acumulador nativo. Un error de herramienta sigue siendo corregible en vez de 502: el hint
-  // `tool_error` pone los nombres permitidos delante del modelo.
   let gateSnapshot = null;
   let decision = null;
   const settleTurn = () => {
@@ -2391,26 +2384,19 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
       textToolErrors,
       nativeToolCalls,
       interceptedToolNames: normalizeDelta.interceptedToolNames,
-      thinkEvidence: attemptThinkEvidence,
+      thinkEvidence: false,
       callsDelivered: false,
       textChannelCut: !!textRunaway?.cutRule(),
-      orphanResidue: containsOrphanProtocolResidue(cleanedText),
+      orphanResidue: safeFallbackToRawText ? false : containsOrphanProtocolResidue(cleanedText),
       hasTools,
       requiresToolCall: requiresToolCall(toolChoice)
     };
-    decision = gate(gateSnapshot, ANTHROPIC_GATE_POLICY);
+    decision = safeFallbackToRawText
+      ? { verdict: 'accept', finishReason: 'stop', reason: null, suppressVisibleText: false }
+      : gate(gateSnapshot, ANTHROPIC_GATE_POLICY);
   };
+  await applyFallbackCleanerForRound();
   settleTurn();
-
-  const config = require('../config/index.js');
-  const maxAttempts = resolveAttemptBudget(null, config.agentTurnMaxAttempts);
-  let attemptsMade = 1;
-  let streamBrokeOnRetry = false;
-  let protocolRecoveryRetried = false;
-  // finding 2：拦截重试会用重试轮的解析结果整体替换 cleanedText。若重试轮空手
-  // 而归，绝不能拿 502 换掉已经拿到的叙述 —— 留底，收尾时兜底交付（同流式分支
-  // "迟到的叙述胜过死掉的会话"的精神）。留底形态：{ stripped, raw, spans }。
-  let narrationFallback = null;
 
   while (attemptsMade < maxAttempts && decision.verdict === 'retry') {
     const retryReason = decision.reason;
@@ -2480,23 +2466,11 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
     // 每轮全新的累加器，否则上一轮的错误会一直跟着走。原生晋升的按轮状态一并复位。
     nativeToolAccumulator = createNativeToolCallAccumulator({ allowedToolNames, toolSchemas });
     promotedNativeCalls = [];
-    nativeThinkEvidence = false;
     stopRequested = false;
     nativePhases.clear();
-    // 文本通道守卫、检测解析器与已放行的正文/调用同样按轮全新。
     startTextRound();
-    // normalizeDelta 在本分支是跨 attempt 共享的 —— 这本身是个已知缺陷（流式分支
-    // 每轮新建；统一两个循环的计划在 lohari 仓库
-    // _bmad-output/implementation-artifacts/spec-qwen2api-unify-agent-loop.md）。
-    // 在那之前：拦截计数必须按轮**就地**归零（length = 0，不能重新赋值 ——
-    // el normalizador empuja sobre ESE array y el snapshot lo lee de la misma
-    // propiedad; reasignarla los desincroniza），否则上一轮的丢弃会把
-    // 成功的重试再判成拦截，协议恢复名额被烧光后以 502 收场。
     normalizeDelta.interceptedToolNames.length = 0;
-    // 判定输入按轮清零（thinkingContent 本身继续累计 —— 响应交付语义不动）。
-    attemptThinkingContent = '';
     upstreamFinishReason = null;
-    // usage 也按轮全新：报的是最后一轮上游给的，没给就估算，绝不继承上一轮的。
     upstreamUsage = null;
     const retryResult = await consumeUpstream(retryResp.response, onUpstreamDelta, { shouldStop: () => stopRequested });
     upstreamCompleted = retryResult.completed;
@@ -2505,6 +2479,7 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
       break;
     }
     const retried = answerContent.slice(before.length);
+    roundRawAnswer = retried;
     const parsedRetry = textRunaway?.cutRule()
       ? settledStreamedRound()
       : parseToolCallsFromText(retried, { allowedToolNames, toolSchemas });
@@ -2513,14 +2488,10 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
     cleanedText = stripAgentTags(parsedRetry.cleanedText);
     textToolErrors = parsedRetry.errors;
     toolErrors = [...textToolErrors, ...nativeToolAccumulator.getErrors()];
-    // 交付轮换人：原始文本与登记 span 一起换（丢了这行，上一轮的 span 配不上
-    // 本轮文本，残渣原样上线 —— 有测试钉住）。
     roundRawCleanedText = parsedRetry.cleanedText;
     roundResidueSpans = parsedRetry.residueSpans || [];
-    // 重试轮的 think phase 同样要定案：晋升或留证据，下一轮定案才看得见。
-    settleThinkPhase();
-    // La ronda del reintento también es un intento: se arma su snapshot y la puerta vuelve
-    // a decidir (el `decision` que lee la condición del loop es este).
+    roundHadTagSignal = parsedRetry.hadTagSignal === true || !!textParser?.hasToolTagSignal();
+    await applyFallbackCleanerForRound();
     settleTurn();
   }
 
@@ -2578,8 +2549,8 @@ const handleAnthropicNonStream = async (res, ctx, upstream) => {
   // 当回答发出去（frozen matrix：never an empty-content message / raw protocol
   // never reaches a client）。剥后还有真实正文的轮子照常交付 —— 一句散文 + 一个
   // 迷路的闭标记绝不能升级成 502。
-  const residueOnlyTurn = hasTools && roundResidueSpans.length > 0 && !cleanedText.trim();
-  if (hasTools && toolCalls.length === 0 &&
+  const residueOnlyTurn = !safeFallbackToRawText && hasTools && roundResidueSpans.length > 0 && !cleanedText.trim();
+  if (!safeFallbackToRawText && hasTools && toolCalls.length === 0 &&
       (toolErrors.length > 0 || requiresToolCall(toolChoice) || residueOnlyTurn)) {
     // 这个细节以前存在于 errors 里却被丢掉，于是三种截然不同的原因挤进同一句
     // 不透明的报错，而 unknown_tool 连一行日志都不留。
@@ -2711,7 +2682,13 @@ const handleAnthropicMessages = async (req, res) => {
     // Las MISMAS opciones viajan en los reenvios de correccion (ctx.upstreamOptions): con
     // la clave de sesion el reintento reutiliza el prefijo de historial ya subido en vez
     // de subir y parsear el historial entero otra vez (hasta 3 parses por turno HTTP).
-    const upstreamOptions = { allowContextCompaction: !hasTools, contextPrefixKey };
+    const config = require('../config/index.js');
+    const agentMaxAttempts = hasTools ? resolveAttemptBudget(null, config.agentTurnMaxAttempts) : null;
+    const upstreamOptions = {
+      allowContextCompaction: !hasTools,
+      ...(hasTools && agentMaxAttempts <= 1 ? { maxTransportRetries: 0 } : {}),
+      contextPrefixKey
+    };
     upstreamResp = await sendChatRequest(body, upstreamOptions);
     currentAccount = upstreamResp.currentAccount || null;
     if (!upstreamResp.status || !upstreamResp.response) {

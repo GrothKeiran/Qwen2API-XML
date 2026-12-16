@@ -22,6 +22,7 @@ const {
     openAIErrorShape
 } = require('../utils/upstream-error.js')
 const { runOpenAIAgentTurn } = require('../utils/openai-agent-runtime.js')
+const { resolveAttemptBudget } = require('../utils/agent-turn-gate.js')
 
 const normalizeOpenAIFinishReason = (upstreamReason, upstreamCompleted) => {
     if (typeof upstreamReason === 'string' && upstreamReason.length > 0) {
@@ -401,6 +402,35 @@ const handleOpenAIAgentStream = async (
         }
         : null
 
+    const ARG_CHUNK_SIZE = 32
+    const emittedToolCallIds = new Set()
+    const writeToolCallDelta = (call) => {
+        if (!call || emittedToolCallIds.has(call.id)) return
+        emittedToolCallIds.add(call.id)
+        writeDelta({
+            tool_calls: [{
+                index: call.index,
+                id: call.id,
+                type: 'function',
+                function: { name: call.function.name, arguments: '' }
+            }]
+        })
+        const args = call.function.arguments || '{}'
+        for (let offset = 0; offset < args.length; offset += ARG_CHUNK_SIZE) {
+            writeDelta({
+                tool_calls: [{
+                    index: call.index,
+                    function: { arguments: args.slice(offset, offset + ARG_CHUNK_SIZE) }
+                }]
+            })
+        }
+    }
+    const onToolCall = !config.legacyReasoningInContent
+        ? async (call) => {
+            writeToolCallDelta(call)
+        }
+        : null
+
     let runtime
     try {
         runtime = await runWithSSEHeartbeat(
@@ -411,6 +441,7 @@ const handleOpenAIAgentStream = async (
                 sendChatRequest: options.sendChatRequest || sendChatRequest,
                 on_reasoning_delta: onReasoningDelta,
                 on_content_delta: onContentDelta,
+                on_tool_call: onToolCall,
                 on_upstream_frame: commitStream,
                 isClientDisconnected: () => res.destroyed || res.writableEnded
             }),
@@ -447,7 +478,7 @@ const handleOpenAIAgentStream = async (
     // dejó vacía → falla, no un `finish_reason: stop` sin un solo delta de contenido. Sólo
     // cuando NADA salió aún por el canal de contenido: si ya se emitió texto en vivo, el
     // cliente tiene media respuesta y el 422 del gate es quien cubre ese caso.
-    if (output.residueOnly && !streamedVisibleText) {
+    if (output.residueOnly && !streamedVisibleText && !runtime.safeFallbackToRawText) {
         writeResidueOnlyError(res, '流式')
         return
     }
@@ -462,6 +493,7 @@ const handleOpenAIAgentStream = async (
 
     let bufferedContent = output.content
     const acceptedVisibleText = peelDeliverableText(attempt.visibleText, residueSpans)
+    const trimmedStreamedVisible = streamedVisibleText ? streamedVisibleText.trimStart() : ''
     if (
         streamedVisibleText &&
         acceptedVisibleText.startsWith(streamedVisibleText) &&
@@ -470,6 +502,21 @@ const handleOpenAIAgentStream = async (
         // 正式回复的包装体已经按上游节奏实时发送，只补发极少数尚未发送的尾部，
         // 以及门禁通过后追加的搜索信息等派生内容。
         bufferedContent = `${acceptedVisibleText.slice(streamedVisibleText.length)}${bufferedContent.slice(acceptedVisibleText.length)}`
+    } else if (
+        trimmedStreamedVisible &&
+        acceptedVisibleText.startsWith(trimmedStreamedVisible) &&
+        bufferedContent.startsWith(acceptedVisibleText)
+    ) {
+        // 已流式推出的正文仅比 acceptedVisibleText 多前导空白，只补发尚未推出的尾部
+        bufferedContent = `${acceptedVisibleText.slice(trimmedStreamedVisible.length)}${bufferedContent.slice(acceptedVisibleText.length)}`
+    } else if (
+        streamedVisibleText &&
+        acceptedVisibleText &&
+        streamedVisibleText.trim() === acceptedVisibleText.trim() &&
+        bufferedContent.startsWith(acceptedVisibleText)
+    ) {
+        // 已流式推出的正文与 trim 后的 acceptedVisibleText 等价，仅保留派生尾部
+        bufferedContent = bufferedContent.slice(acceptedVisibleText.length)
     } else if (streamedVisibleText && finishReason !== 'stop' && attempt.streamedControlState?.opened) {
         // length/content_filter 等中止发生在包装闭合前时，不能把带控制标签的原始
         // 缓冲再次作为正文回放；已发送的安全正文由对应 finish_reason 正常收尾。
@@ -479,25 +526,8 @@ const handleOpenAIAgentStream = async (
     if (bufferedReasoning) writeDelta({ reasoning_content: bufferedReasoning })
     if (bufferedContent) writeDelta({ content: bufferedContent })
 
-    const ARG_CHUNK_SIZE = 32
     for (const call of attempt.toolCalls || []) {
-        writeDelta({
-            tool_calls: [{
-                index: call.index,
-                id: call.id,
-                type: 'function',
-                function: { name: call.function.name, arguments: '' }
-            }]
-        })
-        const args = call.function.arguments || '{}'
-        for (let offset = 0; offset < args.length; offset += ARG_CHUNK_SIZE) {
-            writeDelta({
-                tool_calls: [{
-                    index: call.index,
-                    function: { arguments: args.slice(offset, offset + ARG_CHUNK_SIZE) }
-                }]
-            })
-        }
+        writeToolCallDelta(call)
     }
     const completionText = `${output.reasoning}${output.content}${JSON.stringify(attempt.toolCalls || [])}`
     const usage = normalizeAgentUsage(attempt, requestBody, completionText)
@@ -1196,14 +1226,23 @@ const handleChatCompletion = async (req, res) => {
         // reutilizar el prefijo de historial ya subido (utils/context-prefix-cache.js);
         // sin ella cada turno largo sube y parsea el historial entero. Las MISMAS opciones
         // viajan en los reenvios de correccion (upstreamOptions).
-        const requestMessages = Array.isArray(req.body.messages) ? req.body.messages : []
+        const requestMessages = Array.isArray(req.original_messages) && req.original_messages.length > 0
+            ? req.original_messages
+            : (Array.isArray(req.body.messages) ? req.body.messages : [])
+        const requestTools = Array.isArray(req.original_tools) && req.original_tools.length > 0
+            ? req.original_tools
+            : req.body.tools
+        const agentMaxAttempts = req.has_tools === true
+            ? resolveAttemptBudget(null, config.agentTurnMaxAttempts)
+            : null
         const upstreamOptions = {
             allowContextCompaction: req.has_tools !== true,
+            ...(req.has_tools === true && agentMaxAttempts <= 1 ? { maxTransportRetries: 0 } : {}),
             contextPrefixKey: buildContextPrefixKey({
-                userId: req.body.user,
+                userId: req.original_user ?? req.body.user,
                 model,
                 system: requestMessages.find(message => message?.role === 'system')?.content ?? '',
-                tools: req.body.tools,
+                tools: requestTools,
                 firstMessage: requestMessages.find(message => message?.role !== 'system') ?? null
             })
         }

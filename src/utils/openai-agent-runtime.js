@@ -18,6 +18,7 @@ const {
   parseAgentControlText,
   createAgentControlStreamParser,
   createAgentTagStripper,
+  stripAgentTags,
   buildAgentRetryHint,
   // Guarda de fuga del canal de texto: una sola implementacion, compartida con
   // anthropic.js (spec agent-turn-cutoff-openai-parity). El `tag` de log es parametro.
@@ -25,6 +26,10 @@ const {
   resolveTextToolCallCap,
   createTextChannelRunawayGuard
 } = require('./agent-turn.js')
+const {
+  shouldTriggerFallbackCleaner,
+  cleanToolCallsWithFallback
+} = require('../lib/fallbackCleaner.js')
 const config = require('../config/index.js')
 const {
   gate,
@@ -204,25 +209,16 @@ const collectOpenAIAgentAttempt = async (upstreamResponse, options = {}) => {
       promotedNativeCalls.push(call)
     }
   }
-  // El canal de PENSAMIENTO no recibe schemas — paridad exacta con anthropic.js (:1201 y
-  // :1721 pasan solo allowedToolNames). Con ellos, un [TOOL CALL] reparable por comillas o
-  // aceptable tras prosa que solo aparece en think phase se rescataria y se promoveria a
-  // llamada ejecutable aqui pero no en Anthropic. El salvage se queda en answer phase.
-  const reasoningStreamParser = typeof options.on_reasoning_delta === 'function'
-    ? createToolCallStreamParser({ allowedToolNames })
-    : null
-  const controlStreamParser = typeof options.on_content_delta === 'function'
+  // 思考块严格隔离：绝不把 Qwen 的 thinking/reasoning 内容送入工具调用解析器，
+  // 防止将思考过程中的示例标签误判为真实工具调用。
+  const useDirectXmlStream = config.agentTurnAcceptBareFinal !== false
+  const deferStreamedProse = requiresToolCall(options.tool_choice)
+  const controlStreamParser = !useDirectXmlStream && typeof options.on_content_delta === 'function'
     ? createAgentControlStreamParser()
     : null
   const controlToolStreamParser = controlStreamParser
     ? createToolCallStreamParser({ allowedToolNames, toolSchemas })
     : null
-  // Guarda de fuga del canal de texto — gemela de la rama NO-stream de anthropic.js.
-  // Este runtime bufferiza el turno entero hasta EOF, asi que no hay nada "ya emitido" que
-  // recoger: se parsea en vivo SOLO para detectar, y la ronda cortada se liquida con lo que
-  // el parser de deteccion habia admitido antes del corte. Se crean sin depender de los
-  // callbacks (a diferencia de los parsers de arriba), asi que no-stream y
-  // LEGACY_REASONING_IN_CONTENT=true quedan cubiertos igual.
   const detectionParser = hasTools
     ? createToolCallStreamParser({ allowedToolNames, toolSchemas })
     : null
@@ -236,47 +232,35 @@ const collectOpenAIAgentAttempt = async (upstreamResponse, options = {}) => {
       tag: 'AGENT'
     })
     : null
-  // textDelta crudo admitido (SIN quitar tags de agente): es el cleanedText de la ronda
-  // cortada y parseAgentControlText necesita los tags intactos para clasificarla. El
-  // stripper de arriba solo alimenta el test de prosa de la regla (c).
   let streamedRawText = ''
   const streamedCalls = []
+  const streamedToolCallIds = new Set()
   const collectTextCall = (call) => {
     streamedCalls.push(call)
     return true
+  }
+  const emitToolCallLive = async (call) => {
+    if (!call || typeof options.on_tool_call !== 'function') return
+    if (streamedToolCallIds.has(call.id)) return
+    streamedToolCallIds.add(call.id)
+    await options.on_tool_call(call, {
+      attemptNumber: Math.max(1, Number(options.attempt_number) || 1)
+    })
   }
   const cutTextChannelTurn = (rule) => {
     stopRequested = true
     textRunaway.cut(rule)
   }
-  /**
-   * Liquidacion de la ronda cortada, con la forma que devuelve parseToolCallsFromText.
-   * No se re-parsea `answer` entero: una llamada partida entre pushes saldria como
-   * truncated_tool_call, el trigger se filtraria como prosa y la llamada que toco el cap
-   * se perderia — nada de eso coincide con lo que la ronda realmente admitio.
-   * Hueco asumido: el markdown de imagenes entra en `answer` sin pasar por este parser, asi
-   * que una ronda cortada no lo incluye (imagenes y herramientas no coexisten en t2t).
-   */
-  const settledTextRound = () => ({
+  const settledTextRound = (includeErrors = false) => ({
     cleanedText: streamedRawText,
     toolCalls: streamedCalls,
-    // Una ronda cortada NO superficializa errores del parser — ni los del push disparador ni
-    // los de pushes anteriores. La puerta mira `toolErrors` ANTES que `toolCalls`: cualquier
-    // error superviviente reintentaria la ronda y
-    // volveria a lanzar la fuga que el corte acaba de detener, hasta agotar intentos y morir
-    // en 502. Es la paridad con anthropic.js, donde decideRetryReason corta en seco con
-    // `if (emittedCalls) return null` (:1080) / `if (toolCalls.length > 0) return null`
-    // (:1749) antes de mirar los errores: una ronda cortada con llamadas admitidas SIEMPRE
-    // se entrega.
-    errors: [],
-    residueSpans: detectionParser.getResidueSpans().filter(span => span.channel === 'text')
+    errors: includeErrors ? detectionParser.getErrors() : [],
+    residueSpans: detectionParser.getResidueSpans().filter(span => span.channel === 'text'),
+    hadTagSignal: detectionParser.hasToolTagSignal()
   })
   let streamedVisibleText = ''
-  // Texto rescatado de un <tool_call> que no parseó. No se emite aquí: el turn gate
-  // todavía puede rechazar esta ronda, y emitirlo ahora lo duplicaría en cada intento
-  // además de contar como "ya salió texto" en la guarda de :409.
   let recoveredContent = ''
-  let recoveredReasoning = ''
+  const recoveredReasoning = ''
   let streamedControlKind = null
   let controlToolParserFlushed = false
 
@@ -420,108 +404,98 @@ const collectOpenAIAgentAttempt = async (upstreamResponse, options = {}) => {
         cutTextChannelTurn(thinkRule)
         return
       }
-      // Ya armado: el think en blanco tampoco entra (inspectThink no dispara con blancos).
       if (textRunaway?.armed()) return
+      // 思考过程严格隔离：只原样透传 reasoning，绝不送入工具调用解析器
       reasoning += normalized.content
-      if (reasoningStreamParser) {
-        const streamed = reasoningStreamParser.push(normalized.content)
-        await emitReasoningDelta(streamed.textDelta)
-        recoveredReasoning += streamed.recoveredText
-      }
+      await emitReasoningDelta(normalized.content)
       return
     }
 
     answerStarted = true
     if (pendingImages.length > 0) {
-      await appendAnswer(`${pendingImages.join('\n\n')}\n\n`)
+      const imageMarkdown = `${pendingImages.join('\n\n')}\n\n`
+      await appendAnswer(imageMarkdown)
+      if (useDirectXmlStream) {
+        streamedRawText += imageMarkdown
+        if (!deferStreamedProse) await emitContentDelta(imageMarkdown, 'plain')
+      }
       pendingImages.forEach(item => emittedImages.add(item))
       pendingImages.length = 0
     }
     if (textRunaway) {
       const parsed = detectionParser.push(normalized.content)
       const stripped = detectionTagStripper.push(parsed.textDelta)
-      // Reglas (b)/(c): al disparar, el texto de ESTE push no se admite; las llamadas ya
-      // completadas en el mismo push si se recogen (bucle de abajo).
+      // Reglas (b)/(c) + 防抢答伪造 tool_result：触发时本 push 的非调用尾巴不放行
       const pushRule = textRunaway.inspectPush(parsed, stripped)
-      if (pushRule) cutTextChannelTurn(pushRule)
-      else streamedRawText += parsed.textDelta
-      // Reglas (a)/(d): la llamada que toca el cap se entrega igual, y ahi se para.
+      if (pushRule) {
+        cutTextChannelTurn(pushRule)
+      } else {
+        streamedRawText += parsed.textDelta
+        recoveredContent += parsed.recoveredText
+        if (useDirectXmlStream && !deferStreamedProse && stripped) {
+          await emitContentDelta(stripped, 'plain')
+        }
+      }
+      // Reglas (a)/(d)：快通道闭合且校验通过的工具调用立即记录并可一次性流式推送
       for (const call of parsed.completedCalls) {
-        // El tope durante el drenaje del push que disparo el corte lo aplica la guarda
-        // compartida (agent-turn.js#inspectCall), una sola vez para los tres llamadores.
+        const beforeLen = streamedCalls.length
         const callRule = textRunaway.inspectCall(call, collectTextCall)
+        if (streamedCalls.length > beforeLen && useDirectXmlStream) {
+          await emitToolCallLive(call)
+        }
         if (!callRule) continue
         cutTextChannelTurn(callRule)
         if (callRule === 'cap') break
       }
       textRunaway.endPush()
-      // Cortado: el push disparador no llega a `answer`, ni al controlStreamParser, ni al
-      // cliente. `stopRequested` destruye el upstream en el siguiente frame (sse.js).
       if (textRunaway.cutRule()) return
     }
     await appendAnswer(normalized.content)
   }, { shouldStop: () => stopRequested })
 
   const textChannelCut = !!textRunaway?.cutRule()
-  // Tras un corte no se hace flush de ningun parser de texto: lo que queda en el buffer es
-  // el resto del push descontrolado (medio trigger / medio payload) y el flush lo condenaria
-  // como truncated_tool_call -> toolErrors>0 -> reintento (la puerta veta antes de la rama de
-  // llamadas), anulando el corte.
-  if (reasoningStreamParser && !textChannelCut) {
-    const streamed = reasoningStreamParser.flush()
-    await emitReasoningDelta(streamed.textDelta)
-    recoveredReasoning += streamed.recoveredText
-  }
-  // El mismo guarda para la cadena control -> controlTool -> cliente. Hoy es defensa en
-  // profundidad, no un camino vivo: el controlStreamParser solo emite dentro de un cuerpo
-  // <agent_final>, y una ronda cortada que arrastre ese envoltorio la rechaza la puerta
-  // (invalid_control) antes de entregar nada. Se queda porque la regla es "tras un corte no
-  // se hace flush de NINGUN parser de texto" y el dia que la puerta se relaje esto ya esta bien.
   if (controlStreamParser && !textChannelCut) {
     await consumeControlStreamResult(controlStreamParser.flush())
   }
+  if (useDirectXmlStream && detectionParser && !textChannelCut) {
+    const tail = detectionParser.flush()
+    const tailStripped = `${detectionTagStripper.push(tail.textDelta)}${detectionTagStripper.flush()}`
+    streamedRawText += tail.textDelta
+    recoveredContent += tail.recoveredText
+    if (!deferStreamedProse && tailStripped) {
+      await emitContentDelta(tailStripped, 'plain')
+    }
+    for (const call of tail.completedCalls) {
+      if (collectTextCall(call)) {
+        await emitToolCallLive(call)
+      }
+    }
+  }
 
-  // La ronda cortada se liquida con el parser de deteccion; las demas siguen re-parseando
-  // `answer` entero como hasta ahora.
+  // 结算文本通道：截断轮用检测解析器已放行的结果（不含截断造成的假错）；
+  // 直接 XML 流式模式同样复用检测解析器结果（保证 call.id 与实时流式推送完全一致）。
   const textTools = textChannelCut
-    ? settledTextRound()
-    : (hasTools
-      ? parseToolCallsFromText(answer, { allowedToolNames, toolSchemas })
-      : { cleanedText: answer, toolCalls: [], errors: [] })
-  // Sin schemas, igual que el parser de streaming del canal de pensamiento (paridad con
-  // anthropic.js:1721): el rescate por schema no promueve llamadas desde el think phase.
-  const reasoningTools = hasTools && textTools.toolCalls.length === 0 && !textTools.cleanedText.trim()
-    ? parseToolCallsFromText(reasoning, { allowedToolNames })
-    : { cleanedText: reasoning, toolCalls: [], errors: [] }
-  // 回合结束：打开中的原生调用按 round_end 关闭并排出，再 finalize() 单发结算 OpenAI
-  // 形状的 tool_calls（原生的已排空，不会出来第二次）。
+    ? settledTextRound(false)
+    : (useDirectXmlStream && detectionParser
+      ? settledTextRound(true)
+      : (hasTools
+        ? parseToolCallsFromText(answer, { allowedToolNames, toolSchemas })
+        : { cleanedText: answer, toolCalls: [], errors: [], hadTagSignal: false }))
+  // 回合结束：打开中的原生调用按 round_end 关闭并排出，再 finalize() 单发结算
   let nativeToolCalls = []
   if (nativeTools) {
     nativeTools.closeOpen('round_end')
     drainPromotedNativeCalls()
     nativeToolCalls = [...promotedNativeCalls, ...nativeTools.finalize()]
   }
-  // 部分 thinking 模型会把“整个可执行工具块”放进 think phase 后直接 EOF。
-  // 仅当 thinking 除独立工具块外没有任何文字时才接纳，避免把推理中的示例或
-  // 尚未决定执行的调用当成真实动作。
-  const standaloneReasoningCalls = reasoningTools.toolCalls.length > 0 &&
-    !reasoningTools.cleanedText.trim() &&
-    reasoningTools.errors.length === 0
-    ? reasoningTools.toolCalls
-    : []
-  // 原生优先（本运行时改动前的语义：`nativeToolCalls.length > 0 ? nativeToolCalls : 文本`）：
-  // 有一个过闸的原生调用，本轮文本通道的调用整体丢弃 —— 两个通道合并会让一条写坏/顺手写的
-  // 文本 [TOOL CALL] 与结构化的原生调用一起执行。这里整轮都在缓冲，丢得掉（anthropic.js
-  // 的文本调用是内联发射的，收不回来）。登记簿仍管其余的同名同参数副本，再统一编号。
-  const textChannelCalls = textTools.toolCalls.length > 0 ? textTools.toolCalls : standaloneReasoningCalls
+  // 严格隔离思考过程：绝不从 reasoning 抽取或晋升任何工具调用
+  const textChannelCalls = textTools.toolCalls || []
   if (nativeToolCalls.length > 0 && textChannelCalls.length > 0) {
     logger.warn(
       `OpenAI Agent 本轮原生工具调用优先，丢弃文本通道的 ${textChannelCalls.length} 个调用（${textChannelCalls.map(call => call.function.name).join(', ')}）`,
       'AGENT'
     )
   }
-  // Sembrado con las llamadas ya ejecutadas (chat-middleware.js#processRequestBody).
-  // Una entrada sembrada NO suprime — solo deja un warn con nombre y ordinal.
   const admitToolCall = createToolCallLedger({ seed: options.tool_history_calls })
   const toolCalls = [
     ...nativeToolCalls,
@@ -533,24 +507,12 @@ const collectOpenAIAgentAttempt = async (upstreamResponse, options = {}) => {
       return false
     })
     .map((call, index) => ({ ...call, index }))
-  // 文本来源与原生来源分开记：原生接纳时，文本来源的错误意味着 visibleText 里混着写坏的
-  // [TOOL CALL]（evaluate 据此把正文置空）；原生来源的（平台调用的 unknown_tool 之类）不算。
-  const textToolErrors = [
-    ...(textTools.errors || []),
-    ...(textTools.toolCalls.length === 0 && !textTools.cleanedText.trim()
-      ? (reasoningTools.errors || [])
-      : [])
-  ]
+  const textToolErrors = [...(textTools.errors || [])]
   const toolErrors = [
     ...textToolErrors,
     ...(nativeTools?.getErrors?.() || [])
   ]
   const control = parseAgentControlText(textTools.cleanedText)
-  // Registro del residuo condenado, ya rebasado a coordenadas de `visibleText`: la capa de
-  // entrega (chat.js#prepareAgentOutput) lo pela por posición, gemela de anthropic.js:1501.
-  // La DETECCIÓN no se toca — `visibleText` sigue byte a byte como salió del parser, porque
-  // containsOrphanProtocolResidue decide malformed_protocol sobre él y pelarlo aquí apagaría
-  // el reintento que hoy recupera la ronda.
   const residueSpans = hasTools
     ? rebaseResidueSpans(textTools.cleanedText, control.text, textTools.residueSpans, control.segments)
     : []
@@ -561,16 +523,14 @@ const collectOpenAIAgentAttempt = async (upstreamResponse, options = {}) => {
   }
 
   return {
-    reasoning: standaloneReasoningCalls.length > 0 ? reasoningTools.cleanedText : reasoning,
+    reasoning,
     rawAnswer: answer,
     visibleText: control.text,
     controlKind: control.kind,
-    // Residuo de protocolo condenado por el parser, en coordenadas de `visibleText`.
-    // Hasta esta spec se calculaba y se tiraba al suelo: stripToolCallResidue tenía cuatro
-    // llamadores en anthropic.js y CERO aquí, y por eso un `[END TOOL CALL]` huérfano salía
-    // como texto del asistente (20 casos medidos sobre 192 sesiones reales).
     residueSpans,
     streamedVisibleText,
+    streamedToolCallIds: [...streamedToolCallIds],
+    hadTagSignal: textTools.hadTagSignal === true || !!detectionParser?.hasToolTagSignal(),
     recoveredContent,
     recoveredReasoning,
     streamedControlKind,
@@ -786,7 +746,7 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
     return merged
   }
 
-  for (let attemptNumber = 1; attemptNumber <= maxAttempts; attemptNumber++) {
+  for (let attemptNumber = 1; attemptNumber <= maxAttempts; attemptNumber += 1) {
     attemptsMade = attemptNumber
     let attempt
     try {
@@ -803,6 +763,8 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
       const replayBody = (quotaFailure || challengeFailure) && !deliveredOutput
         ? createAccountReplayBody(options.requestBody)
         : null
+      // 统一请求级发包预算：当 attemptNumber >= maxAttempts（含 maxAttempts=1）时禁止一切同回合重发，
+      // 仅保留 recordFailedAccount 的账号冷却/熔断记录供下一次客户端请求自然轮换。
       if (!replayBody || !currentAccount?.email || !(error.accountFailureRecorded || challengeFailure) ||
           attemptNumber >= maxAttempts || typeof requestSender !== 'function' ||
           options.isClientDisconnected?.() || (challengeFailure && challengeFailovers >= 1)) {
@@ -813,7 +775,7 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
       if (!replacementAccount?.token || attemptedAccounts.has(replacementAccount.email)) throw error
       attemptedAccounts.add(replacementAccount.email)
       if (challengeFailure) challengeFailovers += 1
-      logger.warn(`Agent attempt ${attemptNumber}/${maxAttempts}: ${error.code}; retrying with a different healthy account`, 'AGENT')
+      logger.warn(`Agent failover ${attemptNumber}/${maxAttempts - 1}: ${error.code}; retrying with a different healthy account`, 'AGENT')
       currentAccount = replacementAccount
       // Re-externalize the original complete prompt; never reuse another account's
       // conversation IDs or a shortened prompt. A quota switch also re-uploads the history.
@@ -850,6 +812,54 @@ const runOpenAIAgentTurn = async (initialResponse, options = {}) => {
       upstreamContext = { chatId: retryResponse.chatId || null, parentId: null, responseId: null }
       continue
     }
+    // 快慢双通道：本地快通道未通过且命中慢通道触发条件时，调用外部小模型受限解码兜底
+    const fallbackCheck = shouldTriggerFallbackCleaner({
+      rawText: attempt.rawAnswer,
+      cleanedText: attempt.visibleText,
+      toolCalls: attempt.toolCalls,
+      errors: attempt.toolErrors,
+      hasTools: options.has_tools !== false,
+      toolChoice: options.tool_choice,
+      allowedToolNames: options.allowed_tool_names,
+      toolSchemas: options.tool_schemas,
+      hadTagSignal: attempt.hadTagSignal
+    })
+    if (fallbackCheck.trigger) {
+      const cleanerResult = await cleanToolCallsWithFallback({
+        rawText: attempt.rawAnswer,
+        allowedToolNames: options.allowed_tool_names,
+        toolSchemas: options.tool_schemas,
+        toolChoice: options.tool_choice,
+        triggerReason: fallbackCheck.reason,
+        cleanerConfig: options.fallbackCleanerConfig,
+        httpPost: options.fallbackHttpPost
+      })
+      attempt.fallbackCleanerStatus = cleanerResult.status
+      if (cleanerResult.ok && cleanerResult.toolCalls.length > 0) {
+        attempt.toolCalls = cleanerResult.toolCalls
+        attempt.toolErrors = []
+        attempt.textToolErrors = []
+        attempt.recoveredContent = ''
+        attempt.residueSpans = []
+      } else if (cleanerResult.fallbackToRawText && String(attempt.rawAnswer || '').trim()) {
+        // 防幻觉安全退回：只要慢通道明确返回 plain_text / missing_params / 二次校验失败 / 超时 / 不可用
+        // 且存在原始可见正文，直接结束回合并把主模型原始文本安全透传给客户端，不进入旧格式门禁重试。
+        attempt.visibleText = stripAgentTags(attempt.rawAnswer)
+        attempt.residueSpans = []
+        attempt.recoveredContent = ''
+        attempt.safeFallbackToRawText = true
+        return {
+          ok: true,
+          currentAccount,
+          attempt,
+          finishReason: 'stop',
+          attempts: attemptNumber,
+          suppressVisibleText: false,
+          safeFallbackToRawText: true
+        }
+      }
+    }
+
     // La decisión es de la puerta: un snapshot de este intento más la política de esta
     // superficie. El cupo de recuperación de protocolo es del loop, y viaja como ausencia de
     // evidencia en el snapshot (ver buildOpenAIAgentGateSnapshot).

@@ -319,8 +319,8 @@ const rawStream = (frames) => {
 };
 
 const TWO_TEXT_CALLS =
-  '[TOOL CALL]{"name":"Bash","arguments":{"command":"git status"}}[END TOOL CALL]' +
-  '[TOOL CALL]{"name":"Read","arguments":{"file_path":"a.txt"}}[END TOOL CALL]';
+  '<tool_call>\n<name>Bash</name>\n<param name="command">git status</param>\n</tool_call>\n' +
+  '<tool_call>\n<name>Read</name>\n<param name="file_path">a.txt</param>\n</tool_call>';
 
 describe('tool_call ids: the OpenAI path keeps the call_ namespace', () => {
   it('two tool calls in one turn keep call_ ids and stay unique', async () => {
@@ -417,8 +417,8 @@ describe('history rendering: tool turns survive a request that declares no tools
       'el turno del assistant que solo lleva tool_use se perdio, o el resultado quedo con rol "tool"'
     );
     assert.equal(lines[0].content, 'Lee a.txt');
-    assert.match(lines[1].content, /\[TOOL CALL #1\]/, 'la llamada del assistant no se renderizo');
-    assert.match(lines[1].content, /"name":"Read"/);
+    assert.match(lines[1].content, /<tool_call>/, 'la llamada del assistant no se renderizo');
+    assert.match(lines[1].content, /<name>Read<\/name>/);
     assert.match(lines[2].content, /\[TOOL RESULT #1: Read\]/, 'el resultado no se correlaciono con su llamada');
     assert.match(lines[2].content, /contenido de a\.txt/);
     assert.equal(lines[3].content, 'El archivo dice hola.');
@@ -429,7 +429,7 @@ describe('history rendering: tool turns survive a request that declares no tools
     assert.equal(hasTools, false, 'tool_choice none debe seguir apagando el runtime de herramientas');
     const lines = historyLines(body);
     assert.deepEqual(lines.map(l => l.role), ['user', 'assistant', 'user', 'assistant']);
-    assert.match(lines[1].content, /\[TOOL CALL #1\]/);
+    assert.match(lines[1].content, /<tool_call>/);
     assert.match(lines[2].content, /\[TOOL RESULT #1: Read\]/);
   });
 
@@ -518,10 +518,10 @@ describe('inbound thinking blocks survive into history', () => {
 
     // El orden importa: el razonamiento explica la llamada, va antes de ella.
     assert.ok(
-      assistantLine.content.indexOf('[END THINKING]') < assistantLine.content.indexOf('[TOOL CALL #1]'),
+      assistantLine.content.indexOf('[END THINKING]') < assistantLine.content.indexOf('<tool_call>'),
       'el thinking debe preceder al bloque de llamada que explica'
     );
-    assert.match(assistantLine.content, /"name":"Read"/, 'la llamada se perdio al insertar el thinking');
+    assert.match(assistantLine.content, /<name>Read<\/name>/, 'la llamada se perdio al insertar el thinking');
 
     // La firma es un opaco del wire de Anthropic: no aporta nada al modelo y ocupa.
     assert.ok(!assistantLine.content.includes('sig_abc'), 'la signature no debe viajar en la historia');
@@ -541,7 +541,7 @@ describe('inbound thinking blocks survive into history', () => {
     );
     assert.match(assistantLine.content, /redacted/i, 'no quedo ninguna marca de que hubo razonamiento redactado');
     assert.ok(assistantLine.content.length < 400, 'el placeholder de redacted_thinking no es corto');
-    assert.match(assistantLine.content, /\[TOOL CALL #1\]/, 'la llamada se perdio');
+    assert.match(assistantLine.content, /<tool_call>/, 'la llamada se perdio');
   });
 
   it('neutralises protocol markers inside the thinking text', async () => {
@@ -568,7 +568,7 @@ describe('inbound thinking blocks survive into history', () => {
       'el cuerpo del thinking pudo forjar su propio cierre'
     );
     // El marcador REAL que escribe foldToolMessages sigue intacto.
-    assert.match(assistantLine.content, /\[TOOL CALL #1\]/, 'la neutralizacion se comio el marcador real');
+    assert.match(assistantLine.content, /<tool_call>/, 'la neutralizacion se comio el marcador real');
   });
 
   it('caps retained thinking per message and keeps the end, where the decision is', async () => {
@@ -593,7 +593,7 @@ describe('inbound thinking blocks survive into history', () => {
       !assistantLine.content.includes('PRINCIPIO_DEL_RAZONAMIENTO'),
       'el recorte deberia quitar la cabecera, no la cola'
     );
-    assert.match(assistantLine.content, /\[TOOL CALL #1\]/, 'la llamada se perdio al recortar');
+    assert.match(assistantLine.content, /<tool_call>/, 'la llamada se perdio al recortar');
   });
 
   // La asimetria con la rama `user` es deliberada, no un descuido: segun la spec el
@@ -630,7 +630,7 @@ describe('inbound thinking blocks survive into history', () => {
       !body.messages[0].content.includes('THINKING'),
       'una historia sin bloques thinking no debe ganar delimitadores'
     );
-    assert.match(lines[1].content, /\[TOOL CALL #1\]/);
+    assert.match(lines[1].content, /<tool_call>/);
     assert.equal(lines[0].content, 'Lee a.txt');
   });
 });
@@ -711,8 +711,8 @@ describe('history rendering: the OpenAI twin keeps tool turns when the request s
     );
     assert.ok(!lines.some(l => l.role === 'tool'), 'el rol "tool" no existe en el envelope');
     assert.equal(lines[0].content, 'Lee a.txt');
-    assert.match(lines[1].content, /\[TOOL CALL #1\]/, 'la llamada del assistant no se renderizo');
-    assert.match(lines[1].content, /"name":"Read"/);
+    assert.match(lines[1].content, /<tool_call>/, 'la llamada del assistant no se renderizo');
+    assert.match(lines[1].content, /<name>Read<\/name>/);
     assert.match(lines[2].content, /\[TOOL RESULT #1: Read\]/, 'el resultado no se correlaciono con su llamada');
     assert.match(lines[2].content, /contenido de a\.txt/);
     assert.equal(lines[3].content, 'El archivo dice hola.');
@@ -723,7 +723,7 @@ describe('history rendering: the OpenAI twin keeps tool turns when the request s
     assert.equal(req.has_tools, false, 'tool_choice none debe seguir apagando el runtime de herramientas');
     const lines = openAiHistoryLines(req);
     assert.deepEqual(lines.map(l => l.role), ['user', 'assistant', 'user', 'assistant']);
-    assert.match(lines[1].content, /\[TOOL CALL #1\]/);
+    assert.match(lines[1].content, /<tool_call>/);
     assert.match(lines[2].content, /\[TOOL RESULT #1: Read\]/);
   });
 
@@ -765,7 +765,7 @@ describe('history rendering: the OpenAI twin keeps tool turns when the request s
       }
     ]);
     assert.deepEqual(req.body.messages[0].files, [{ type: 'image', url: IMG_URL }]);
-    assert.match(req.body.messages[0].content, /\[TOOL CALL #1\]/, 'el fold debe correr en este caso');
+    assert.match(req.body.messages[0].content, /<tool_call>/, 'el fold debe correr en este caso');
   });
 });
 
@@ -815,7 +815,7 @@ describe('ordinal collision: only the fold may write protocol markers into histo
     ]);
     assert.ok(!folded[0].content.includes('[TOOL CALL'), 'un [TOOL CALL] citado sigue vivo en la historia');
     assert.ok(!folded[0].content.includes('[END TOOL CALL]'));
-    assert.match(folded[1].content, /\[TOOL CALL #1\]/, 'la llamada real si conserva su marcador');
+    assert.match(folded[1].content, /<tool_call>/, 'la llamada real si conserva su marcador');
   });
 
   it('neutralises the assistant free text that precedes its own tool calls', () => {
@@ -828,7 +828,7 @@ describe('ordinal collision: only the fold may write protocol markers into histo
     ]);
     assert.ok(!folded[0].content.includes('[TOOL RESULT #9'), 'el texto libre del assistant entro sin defusar');
     assert.match(folded[0].content, /\(TOOL RESULT #9: Read\]/);
-    assert.match(folded[0].content, /\[TOOL CALL #1\]/, 'el bloque que escribe el fold si conserva su marcador');
+    assert.match(folded[0].content, /<tool_call>/, 'el bloque que escribe el fold si conserva su marcador');
   });
 
   it('defuses text items without touching media items, and leaves clean messages identical', () => {
@@ -882,9 +882,12 @@ describe('ordinal collision: only the fold may write protocol markers into histo
       { role: 'user', content: 'sigue' }
     ]);
     const content = req.body.messages[0].content;
-    const historyBlock = content.slice(content.indexOf('# Conversation history (JSONL)'));
+    const historyBlock = content.slice(
+      content.indexOf('# Conversation history (JSONL)'),
+      content.indexOf('# Current message')
+    );
     assert.equal((historyBlock.match(/\[TOOL RESULT #1: Read\]/g) || []).length, 1);
-    assert.equal((historyBlock.match(/\[TOOL CALL #1\]/g) || []).length, 1);
+    assert.equal((historyBlock.match(/<tool_call>/g) || []).length, 1);
   });
 });
 
@@ -968,7 +971,7 @@ describe('the thinking delimiter is not forgeable from any channel', () => {
     const assistantLine = historyLines(body).find(l => l.role === 'assistant');
     assert.match(assistantLine.content, /^\[THINKING\]\nrazonamiento real\n\[END THINKING\]\n/);
     assert.match(assistantLine.content, /texto assistant con \(END THINKING\] forjado/);
-    assert.match(assistantLine.content, /\[TOOL CALL #1\]/, 'el marcador real de llamada se perdio');
+    assert.match(assistantLine.content, /<tool_call>/, 'el marcador real de llamada se perdio');
   });
 
   it('defuses both delimiters forged by a tool_result body', async () => {

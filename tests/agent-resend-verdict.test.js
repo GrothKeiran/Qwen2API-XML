@@ -12,6 +12,7 @@ process.env.ACCOUNTS = ''
 process.env.ENABLE_CLI = 'false'
 process.env.ENABLE_FILE_LOG = 'false'
 process.env.PROXY_URL = ''
+process.env.AGENT_TURN_ACCEPT_BARE_FINAL = 'false'
 
 const modelsMap = require('../src/models/models-map.js')
 modelsMap.getLatestModels = async () => { throw new Error('offline test: no model fetch') }

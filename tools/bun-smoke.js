@@ -170,6 +170,10 @@ async function main() {
       ENABLE_FILE_LOG: standalone ? 'true' : 'false',
       LOG_LEVEL: standalone ? 'INFO' : 'ERROR',
       CACHE_MODE: standalone ? 'file' : 'default',
+      // Mid-stream quota failover smoke step below exercises buffering uncommitted draft prose
+      // (strict <agent_final> mode) and switching to the second account.
+      AGENT_TURN_MAX_ATTEMPTS: '2',
+      AGENT_TURN_ACCEPT_BARE_FINAL: 'false',
       QWEN_CHAT_PROXY_URL: `http://127.0.0.1:${upstreamPort}`,
       QWEN_CLI_PROXY_URL: `http://127.0.0.1:${upstreamPort}`
     }

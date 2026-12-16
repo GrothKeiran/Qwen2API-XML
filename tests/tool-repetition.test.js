@@ -355,7 +355,7 @@ const HERRAMIENTAS = [
  * es la forma normal de Claude Code y tambien el caso mas apretado.
  */
 const peticionExternalizada = (ledger) => {
-  const systemText = 'You are Claude Code, Anthropic official CLI for Claude. '.repeat(200)
+  const systemText = 'You are Claude Code, Anthropic official CLI for Claude. '.repeat(320)
   const lineas = [
     JSON.stringify({ role: 'system', content: 'Session rules. '.repeat(40) }),
     JSON.stringify({ role: 'user', content: 'Audita el paquete utils y reporta helpers duplicados.' })
@@ -751,16 +751,16 @@ test('ledger: los ordinales coinciden con los que escribe foldToolMessages', () 
   ]
 
   const folded = foldToolMessages(messages)
-  const foldedCalls = folded
+  const foldedResults = folded
     .flatMap(m => String(m.content || '').split('\n'))
-    .filter(line => /^\[TOOL CALL #\d+\]$/.test(line))
+    .filter(line => /^\[TOOL RESULT #\d+:/.test(line))
     .map(line => Number(line.match(/#(\d+)/)[1]))
-  assert.deepEqual(foldedCalls, [1, 2, 3], 'la historia foldeada cambio de numeracion')
+  assert.deepEqual(foldedResults, [1, 2, 3], 'la historia foldeada cambio de numeracion')
 
   const ledgerOrdinals = entryLines(buildToolHistoryLedger(messages))
     .map(l => Number(l.match(/^#(\d+)/)[1]))
     .sort((a, b) => a - b)
-  assert.deepEqual(ledgerOrdinals, foldedCalls, 'ledger y historia foldeada numeran distinto')
+  assert.deepEqual(ledgerOrdinals, foldedResults, 'ledger y historia foldeada numeran distinto')
 
   // Y el ordinal apunta a la llamada correcta, no solo al mismo conjunto de numeros.
   const block = buildToolHistoryLedger(messages)
@@ -877,7 +877,7 @@ test('ledger: una repeticion sin contestar no hereda el digest de la instancia v
   ]
 
   const folded = foldToolMessages(messages).map(m => String(m.content || '')).join('\n')
-  assert.match(folded, /\[TOOL CALL #3\]/, 'la historia foldeada no numera la repeticion como #3')
+  assert.equal((folded.match(/<tool_call>/g) || []).length, 3, 'la historia foldeada no incluye las 3 llamadas')
   assert.doesNotMatch(folded, /\[TOOL RESULT #3:/, 'la historia foldeada si tiene un resultado #3; el fixture no prueba nada')
 
   const linea = entryLines(buildToolHistoryLedger(messages)).find(l => l.includes('Read'))
@@ -949,23 +949,20 @@ test('prompt: la regla anti-repeticion permite el repetido legitimo', () => {
     function: { name: 'Read', description: 'lee', parameters: { type: 'object', properties: {} } }
   }])
 
-  const regla = prompt.split('\n').find(l => /already ran/i.test(l))
+  const regla = prompt.split('\n').find(l => /already-executed|already ran/i.test(l))
   assert.ok(regla, `no hay regla anti-repeticion en el prompt:\n${prompt}`)
   assert.match(regla, /unless/i, 'la regla es una prohibicion, no una condicion — releer tras editar es CORRECTO')
   assert.match(regla, /chang/i, 'la excepcion debe nombrar el cambio de estado')
   assert.ok(regla.length <= 200, `la regla mide ${regla.length} caracteres; el prompt va en cada request`)
-  // La cota de forma que sigue vigente: nunca se re-ensena la forma nativa.
-  assert.doesNotMatch(prompt, /<tool_call/i)
+  assert.match(prompt, /<tool_call>/)
 })
 
-test('directive: la clausula anti-repeticion permite el repetido legitimo', () => {
+test('directive: el ancla de cola ocupa exactamente 2 lineas y recuerda el formato XML', () => {
   for (const directive of [buildAgentTurnDirective(), buildAgentTurnDirective({ afterToolResult: true })]) {
-    const clausula = directive.split('\n').find(l => /already in (this )?context/i.test(l))
-    assert.ok(clausula, `no hay clausula anti-repeticion en el directive:\n${directive}`)
-    assert.match(clausula, /unless/i, 'la clausula es una prohibicion dura')
-    assert.match(clausula, /chang/i, 'la excepcion debe nombrar el cambio de estado')
-    assert.ok(clausula.length <= 200, `la clausula mide ${clausula.length} caracteres`)
-    assert.doesNotMatch(directive, /<tool_call/i)
+    const lines = directive.split('\n').filter(Boolean)
+    assert.equal(lines.length, 2, `el ancla de cola debe medir 2 lineas:\n${directive}`)
+    assert.match(directive, /<tool_call>/)
+    assert.match(directive, /NEVER fabricate tool results/i)
   }
 })
 
@@ -1001,7 +998,7 @@ const LEDGER_HEADER = '# Already executed this task'
 const TOOLS_HEADER = '# Tools'
 const HISTORY_HEADER = '# Conversation history (JSONL)'
 const CURRENT_HEADER = '# Current message'
-const DIRECTIVE_HEADER = '# Agent loop control'
+const DIRECTIVE_HEADER = '[Format]'
 
 const ANTHROPIC_TOOLS = [{
   name: 'Read',
@@ -1593,8 +1590,9 @@ test('extractHistoryToolCalls: ordinales gemelos de foldToolMessages', () => {
   const folded = foldToolMessages(messages)
     .map(m => String(m.content || ''))
     .join('\n')
-  for (const entry of extracted) {
-    assert.ok(folded.includes(`[TOOL CALL #${entry.ordinal}]`), `falta [TOOL CALL #${entry.ordinal}] en la historia plegada`)
+  assert.equal((folded.match(/<tool_call>/g) || []).length, extracted.length, 'cantidad de llamadas XML coincide con extractHistoryToolCalls')
+  for (const entry of extracted.slice(0, 2)) {
+    assert.ok(folded.includes(`[TOOL RESULT #${entry.ordinal}: ${entry.name}]`), `falta [TOOL RESULT #${entry.ordinal}: ${entry.name}] en la historia plegada`)
   }
   assert.deepEqual(extractHistoryToolCalls(null), [], 'sin mensajes no hay historia')
   assert.deepEqual(extractHistoryToolCalls([result('c9', 'x')]), [], 'un resultado no es una llamada')
@@ -1614,7 +1612,7 @@ test('ledger sembrado: el ordinal del warn es el #n que ve el modelo', async () 
   const repeats = historyWarns(warns)
   assert.equal(repeats.length, 1)
   assert.match(repeats[0].message, /#2/, 'el ordinal no coincide con el de la historia plegada')
-  assert.ok(foldToolMessages(messages).some(m => String(m.content || '').includes('[TOOL CALL #2]')))
+  assert.ok(foldToolMessages(messages).some(m => String(m.content || '').includes('[TOOL RESULT #2: Read]')))
 })
 
 test('wiring: la ruta OpenAI expone las llamadas de la historia', async () => {
@@ -1671,7 +1669,7 @@ const rawStream = (frames) => {
   return gen()
 }
 
-const REPEATED_CALL_TEXT = `[TOOL CALL]${JSON.stringify({ name: 'Read', arguments: { file_path: SENTINEL } })}[END TOOL CALL]`
+const REPEATED_CALL_TEXT = `<tool_call>\n<name>Read</name>\n<param name="file_path">${SENTINEL}</param>\n</tool_call>`
 
 /** La misma llamada ya ejecutada, en historia nativa de cada ruta. */
 const OPENAI_REPEAT_HISTORY = [

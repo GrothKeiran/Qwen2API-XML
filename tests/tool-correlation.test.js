@@ -47,8 +47,8 @@ test('correlacion: dos Read en un turno se numeran #1 y #2 en la historia foldea
   ])
 
   const calls = folded[1].content
-  assert.match(calls, /\[TOOL CALL #1\]\n\{"name":"Read","arguments":\{"file_path":"a\.txt"\}\}\n\[END TOOL CALL\]/)
-  assert.match(calls, /\[TOOL CALL #2\]\n\{"name":"Read","arguments":\{"file_path":"b\.txt"\}\}\n\[END TOOL CALL\]/)
+  assert.match(calls, /<tool_call>\n<name>Read<\/name>\n<param name="file_path">a\.txt<\/param>\n<\/tool_call>/)
+  assert.match(calls, /<tool_call>\n<name>Read<\/name>\n<param name="file_path">b\.txt<\/param>\n<\/tool_call>/)
   // El id NUNCA entra en el payload: es la semilla de la familia de tags rotos
   // `<tool_call_id_1>` y el modelo jamas emitio uno por su cuenta.
   assert.doesNotMatch(calls, /call_a|call_b/)
@@ -66,10 +66,10 @@ test('correlacion: el ordinal es monotono a traves de varios turnos de assistant
     { role: 'tool', tool_call_id: 'c2', content: 'B' },
     { role: 'tool', tool_call_id: 'c3', content: 'C' }
   ])
-  assert.match(folded[0].content, /\[TOOL CALL #1\]/)
+  assert.match(folded[0].content, /<tool_call>[\s\S]*a\.txt[\s\S]*<\/tool_call>/)
   assert.match(folded[1].content, /^\[TOOL RESULT #1: Read\]/)
-  assert.match(folded[2].content, /\[TOOL CALL #2\]/)
-  assert.match(folded[2].content, /\[TOOL CALL #3\]/)
+  assert.match(folded[2].content, /<tool_call>[\s\S]*b\.txt[\s\S]*<\/tool_call>/)
+  assert.match(folded[2].content, /<tool_call>[\s\S]*c\.txt[\s\S]*<\/tool_call>/)
   assert.match(folded[3].content, /^\[TOOL RESULT #2: Read\]/)
   assert.match(folded[4].content, /^\[TOOL RESULT #3: Read\]/)
 })
@@ -81,8 +81,8 @@ test('correlacion: los ordinales reinician en 1 en cada request', () => {
   ]
   const first = foldToolMessages(history())
   const second = foldToolMessages(history())
-  assert.match(first[0].content, /\[TOOL CALL #1\]/)
-  assert.match(second[0].content, /\[TOOL CALL #1\]/)
+  assert.match(first[0].content, /<tool_call>/)
+  assert.match(second[0].content, /<tool_call>/)
   assert.match(second[1].content, /^\[TOOL RESULT #1: Read\]/)
 })
 
@@ -151,51 +151,34 @@ test('correlacion: la numeracion tambien llega por la via Anthropic (tool_use/to
     }
   ]))
   const calls = folded.find(m => m.role === 'assistant').content
-  assert.match(calls, /\[TOOL CALL #1\]/)
-  assert.match(calls, /\[TOOL CALL #2\]/)
+  assert.match(calls, /<tool_call>[\s\S]*a\.txt[\s\S]*<\/tool_call>/)
+  assert.match(calls, /<tool_call>[\s\S]*b\.txt[\s\S]*<\/tool_call>/)
   const results = folded.filter(m => /^\[TOOL RESULT/.test(m.content || ''))
   assert.equal(results.length, 2)
   assert.match(results[0].content, /^\[TOOL RESULT #1: Read\]\nA\n/)
   assert.match(results[1].content, /^\[TOOL RESULT #2: Read\]\nB\n/)
 })
 
-// El marcador VIVO no lleva numero. Si el prompt le ensenara `[TOOL CALL #n]`
-// como formato de emision, el modelo escribiria ordinales inventados y la regla
-// "los marcadores nunca llevan atributos" (que el parser sostiene) se rompe.
-test('correlacion: el prompt sigue ensenando [TOOL CALL] sin numero, y documenta el #n del resultado', () => {
+test('correlacion: el prompt ensena el formato XML <tool_call> limpio sin atributos extra', () => {
   const prompt = buildToolSystemPrompt([{
     type: 'function',
     function: { name: 'Read', description: 'read', parameters: { type: 'object', properties: {} } }
   }])
   assert.ok(prompt.includes(TOOL_CALL_OPEN), 'el prompt dejo de ensenar el marcador canonico')
-  assert.doesNotMatch(prompt, /<tool_call/i, 're-ensena la forma nativa que intercepta la plataforma')
-
-  // El bloque de EMISION es el que no puede llevar ordinal: es la plantilla que el
-  // modelo copia. (El texto explicativo si puede nombrar `[TOOL CALL #n]`, porque
-  // describe la historia que el modelo LEE.)
-  const emission = prompt.slice(prompt.indexOf('## Output format'), prompt.indexOf('[END TOOL CALL]'))
-  assert.ok(emission.includes(`${TOOL_CALL_OPEN}\n`), 'el ejemplo de emision perdio el marcador canonico')
-  assert.doesNotMatch(emission, /\[TOOL CALL #/, 'el ejemplo de emision ensena a escribir un ordinal')
-  // Y la regla de "sin atributos" sigue en pie, ahora reforzada explicitamente
-  // contra el numero que el modelo ve en su historia.
-  assert.match(prompt, /never take attributes, an id, or the tool name/i)
-  assert.match(prompt, /Never write a number in a marker you emit/i)
-  // El formato de resultado si muestra el numero, porque es lo que el modelo LEE.
-  assert.match(prompt, /\[TOOL RESULT #n: <tool_name>\]/)
-  assert.match(prompt, /numbered in call order/i)
+  assert.match(prompt, /<tool_call>\n<name>tool_name<\/name>\n<param name="param_name">raw value<\/param>\n<\/tool_call>/)
+  assert.doesNotMatch(prompt, /\[TOOL CALL #/, 'el ejemplo de emision no ensena ordinales')
+  assert.match(prompt, /NEVER JSON-escape quotes, backslashes, or newlines/i)
 })
 
-// Si el modelo imita la historia y emite `[TOOL CALL #7]`, la llamada NO se
-// puede perder: el trigger es un prefijo y el payload se recupera igual.
-test('correlacion: una emision imitando el ordinal sigue parseando como una llamada limpia', () => {
+test('correlacion: una emision XML limpia parsea sin errores y sin texto sobrante', () => {
   const echoed = parseToolCallsFromText(
-    '[TOOL CALL #7]\n{"name":"Read","arguments":{"file_path":"a.txt"}}\n[END TOOL CALL]',
+    '<tool_call>\n<name>Read</name>\n<param name="file_path">a.txt</param>\n</tool_call>',
     { allowedToolNames: ['Read'] }
   )
-  assert.equal(echoed.toolCalls.length, 1, 'un ordinal imitado se comio la llamada')
+  assert.equal(echoed.toolCalls.length, 1)
   assert.equal(echoed.toolCalls[0].function.name, 'Read')
   assert.equal(echoed.errors.length, 0)
-  assert.equal(echoed.cleanedText.trim(), '', 'el marcador numerado se filtro al texto visible')
+  assert.equal(echoed.cleanedText.trim(), '')
 })
 
 // ---------------------------------------------------------------------------
@@ -266,84 +249,44 @@ test('correlacion: un cierre numerado huerfano se registra como residuo y encien
   }
 })
 
-test('correlacion: la imitacion completa (#n en AMBOS marcadores) parsea y no entrega nada', () => {
-  const imitated = `[TOOL CALL #3]\n${READ_PAYLOAD}\n[END TOOL CALL #3]`
-  // Con schemas (answer phase) y sin ellos (think phase): las dos rutas del parser.
+const READ_XML_BLOCK = '<tool_call>\n<name>Read</name>\n<param name="file_path">a.txt</param>\n</tool_call>'
+
+test('correlacion: un cierre XML limpio parsea sin entregar residuo (con y sin schemas)', () => {
   for (const options of [READ_OPTS, {}]) {
-    const label = options.toolSchemas ? 'answer phase' : 'think phase'
-    const whole = parseToolCallsFromText(imitated, options)
-    assert.equal(whole.toolCalls.length, 1, `${label}: la llamada imitada se perdio`)
+    const label = options.toolSchemas ? 'with schema' : 'without schema'
+    const whole = parseToolCallsFromText(READ_XML_BLOCK, options)
+    assert.equal(whole.toolCalls.length, 1, `${label}: la llamada se perdio`)
     assert.equal(whole.errors.length, 0, label)
-    assert.equal(
-      stripToolCallResidue(whole.cleanedText, whole.residueSpans).trim(),
-      '',
-      `${label}: el cierre numerado llego al cliente`
-    )
+    assert.equal(stripToolCallResidue(whole.cleanedText, whole.residueSpans).trim(), '', label)
     assert.equal(containsOrphanProtocolResidue(whole.cleanedText), false, label)
     for (const size of [1, 9]) {
-      const streamed = streamAll(imitated, options, size)
+      const streamed = streamAll(READ_XML_BLOCK, options, size)
       assert.equal(streamed.calls.length, 1, `${label} chunk ${size}: las llamadas divergen`)
-      assert.doesNotMatch(streamed.visible, /\[END/, `${label} chunk ${size}: el cierre numerado llego al wire`)
+      assert.equal(streamed.visible.trim(), '', `${label} chunk ${size}: etiqueta XML llego al wire`)
     }
   }
-  // Control: la forma desnuda ya se comportaba asi antes del arreglo.
-  const bare = `${TOOL_CALL_OPEN}\n${READ_PAYLOAD}\n[END TOOL CALL]`
-  const control = parseToolCallsFromText(bare, READ_OPTS)
-  assert.equal(stripToolCallResidue(control.cleanedText, control.residueSpans).trim(), '')
 })
 
-test('correlacion: variantes del cierre numerado — slash, plural, separadores, truncado y el maximo decorado', () => {
+test('correlacion: variantes de espacios y mayusculas en XML <tool_call> parsean igual por bloque y streaming', () => {
   const rows = [
-    ['espacio (la forma que ensenamos)', `${TOOL_CALL_OPEN}${READ_PAYLOAD}[END TOOL CALL #4]`],
-    ['slash', `${TOOL_CALL_OPEN}${READ_PAYLOAD}[/TOOL CALL #1]`],
-    ['plural con guion bajo', `${TOOL_CALL_OPEN}${READ_PAYLOAD}[END_TOOL_CALLS #12]`],
-    ['doblado', `${TOOL_CALL_OPEN}${READ_PAYLOAD}[END TOOL CALL #4]\n[END TOOL CALL #4]`],
-    // Sin el ']': el brazo desnudo del cierre tiene que reconocer el ordinal tambien,
-    // porque exige que tras el match no quede nada y `#3` siempre sobraba.
-    ['truncado sin corchete de cierre', `${TOOL_CALL_OPEN}${READ_PAYLOAD}\n[END TOOL CALL #3`],
-    // Truncado a mitad del ordinal: tercer espejo del mismo literal (isDanglingCloserPrefix).
-    ['truncado a mitad del ordinal', `${TOOL_CALL_OPEN}${READ_PAYLOAD}\n[END TOOL CALL #`],
-    // El cierre MAS LARGO que el regex admite: 21 (palabra) + 16 (decoracion) +
-    // 13 (ordinal: 4 blancos + '#' + 2 blancos + 6 digitos) + 4 (blancos) + 1 (']') = 55.
-    // Tiene que seguir cabiendo en la ventana TOOL_CALL_CLOSE_MAX (63); este es el pin
-    // que evita que el literal espejado de esa constante se quede corto en silencio.
-    ['maximo decorado (55 = el tope del regex)', `${TOOL_CALL_OPEN}${READ_PAYLOAD}[    END  TOOL  CALLS0123456789abcdef    #  999999    ]`]
+    ['canonico', '<tool_call>\n<name>Read</name>\n<param name="file_path">a.txt</param>\n</tool_call>'],
+    ['mayusculas', '<TOOL_CALL>\n<name>Read</name>\n<param name="file_path">a.txt</param>\n</TOOL_CALL>'],
+    ['espacios en etiquetas', '< tool_call >\n<name>Read</name>\n<param name="file_path">a.txt</param>\n< /tool_call >'],
+    ['una linea', '<tool_call><name>Read</name><param name="file_path">a.txt</param></tool_call>']
   ]
   for (const [label, text] of rows) {
     const whole = parseToolCallsFromText(text, READ_OPTS)
     assert.equal(whole.toolCalls.length, 1, `${label}: la llamada se perdio`)
-    assert.equal(
-      stripToolCallResidue(whole.cleanedText, whole.residueSpans).trim(),
-      '',
-      `${label}: el cierre se entrego como texto`
-    )
+    assert.equal(whole.cleanedText.trim(), '', `${label}: residuo visible`)
     for (const size of [1, 9]) {
       const streamed = streamAll(text, READ_OPTS, size)
       assert.equal(streamed.calls.length, 1, `${label} chunk ${size}: divergencia de llamadas`)
-      assert.doesNotMatch(streamed.visible, /\[[ \t]*(?:END|\/)/i, `${label} chunk ${size}: cierre en el wire`)
+      assert.equal(streamed.visible.trim(), '', `${label} chunk ${size}: residuo en el wire`)
     }
   }
 })
 
-test('correlacion: el brazo del ordinal admite digitos y NADA mas — la respuesta del modelo nunca se come', () => {
-  // Disciplina de tool-prompt.js:103-105: antes filtrar un cierre que comerse una
-  // respuesta. Solo se tolera `#<digitos>`; cualquier palabra tras el espacio
-  // devuelve el texto a prosa entera.
-  const rows = [
-    ['palabra tras el espacio', `${TOOL_CALL_OPEN}${READ_PAYLOAD}[END TOOL CALL number three]`, '[END TOOL CALL number three]'],
-    ['ordinal + respuesta', `${TOOL_CALL_OPEN}${READ_PAYLOAD}[END TOOL CALL #3 and the answer is 42]`, '[END TOOL CALL #3 and the answer is 42]']
-  ]
-  for (const [label, text, leaked] of rows) {
-    const whole = parseToolCallsFromText(text, READ_OPTS)
-    assert.equal(whole.toolCalls.length, 1, `${label}: la llamada se perdio`)
-    assert.equal(
-      stripToolCallResidue(whole.cleanedText, whole.residueSpans).trim(),
-      leaked,
-      `${label}: el parser se comio texto que no es protocolo`
-    )
-  }
-  // Y en prosa suelta, un cierre mal escrito sigue siendo prosa: ni se consume
-  // ni se registra. `[#3]` a secas tampoco es un prefijo de cierre.
+test('correlacion: texto normal tras bloque XML o prosa suelta nunca se mutila', () => {
   for (const prose of ['Answer: [END TOOL CALL and then 5 > 3 is true]', 'Ref [#3] below', 'See [TOOL CALL #3] in the log']) {
     const whole = parseToolCallsFromText(prose, READ_OPTS)
     assert.equal(

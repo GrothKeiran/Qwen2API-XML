@@ -28,6 +28,11 @@
 // Harness: copiado de tests/openai-agent-turn-cutoff.test.js (cada archivo de test corre en
 // su propio proceso, así que no se comparte).
 
+process.env.AGENT_TURN_MAX_ATTEMPTS = '3';
+process.env.AGENT_TURN_ACCEPT_BARE_FINAL = 'false';
+process.env.AGENT_TURN_ALLOW_PROSE_WITH_TOOLS = 'false';
+process.env.FALLBACK_CLEANER_ENABLED = 'false';
+
 const test = require('node:test');
 const { describe, it } = test;
 const assert = require('node:assert/strict');
@@ -398,7 +403,7 @@ describe('OpenAI: un turno que es 100% residuo falla, no entrega un 200 vacío',
   it('una ronda con llamada de herramienta válida no la toca la guarda', async () => {
     // La guarda exige `toolCalls.length === 0`: un turno que entrega llamadas puede llevar
     // content vacío legítimamente (OpenAI lo permite) y no debe convertirse en 502.
-    const CALL = `[TOOL CALL]${JSON.stringify({ name: 'Read', arguments: { file_path: '/tmp/a' } })}[END TOOL CALL]`;
+    const CALL = '<tool_call>\n<name>Read</name>\n<param name="file_path">/tmp/a</param>\n</tool_call>';
     const sender = scriptedSender();
     const { res, body } = await runNonStream(CALL, sender);
 

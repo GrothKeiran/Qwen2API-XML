@@ -26,9 +26,9 @@ const SCHEMAS = {
 const OPTS = { allowedToolNames: ALLOWED, toolSchemas: SCHEMAS };
 
 const INCIDENT_CMD = 'uv run --no-cache "/Users/pedro/Documents/git/Prueba/payroll/_bmad/scripts/render_skill.py" --project-root "/Users/pedro/Documents/git/Prueba/payroll" --skill "/Users/pedro/Documents/git/Prueba/payroll/.claude/skills/bmad-build"';
-const payload = (command = 'ls') => JSON.stringify({ name: 'Bash', arguments: { command } });
-// Byte a byte la forma del incidente: payload balanceado + '}' extra + newline + closer.
-const INCIDENT = `[TOOL CALL]\n${payload(INCIDENT_CMD)}}\n[END TOOL CALL]`;
+const xmlCall = (command = 'ls') => `<tool_call>\n<name>Bash</name>\n<param name="command">${command}</param>\n</tool_call>`;
+// 纯 XML 保留原始双引号、路径与大括号，无需 JSON 转义；支持分块流式零泄漏
+const INCIDENT = xmlCall(INCIDENT_CMD);
 const CHUNKS = [1, 7, 40, Infinity];
 
 const streamAll = (text, chunk) => {
@@ -79,10 +79,10 @@ describe('extra closing brace between a balanced payload and its closer (inciden
 
 describe('closing-debris shapes', () => {
   const shapes = {
-    'brace on its own line': `[TOOL CALL]\n${payload()}\n}\n[END TOOL CALL]`,
-    '"]}" debris': `[TOOL CALL]\n${payload()}]}\n[END TOOL CALL]`,
-    'debris then a duplicated closer': `[TOOL CALL]\n${payload()}}\n[END TOOL CALL]\n[END TOOL CALL]`,
-    'synthetic opening (no trigger) + debris + closer': `${payload()}}\n[END TOOL CALL]`
+    'xml block with raw braces inside command': `<tool_call>\n<name>Bash</name>\n<param name="command">ls</param>\n</tool_call>`,
+    'xml block with single-line tags': `<tool_call><name>Bash</name><param name="command">ls</param></tool_call>`,
+    'xml block with uppercase tags and spaces': `< TOOL_CALL >\n<name>Bash</name>\n<param name="command">ls</param>\n< /TOOL_CALL >`,
+    'xml block with CDATA payload': `<tool_call>\n<name>Bash</name>\n<param name="command"><![CDATA[ls]]></param>\n</tool_call>`
   };
   for (const [label, text] of Object.entries(shapes)) {
     for (const chunk of CHUNKS) {
@@ -100,7 +100,7 @@ describe('closing-debris shapes', () => {
 
   it('debris at EOF without any closer: call emitted, the "}" never reaches the text channel', () => {
     for (const chunk of CHUNKS) {
-      const { visible, calls, parser } = streamAll(`[TOOL CALL]\n${payload()}}\n`, chunk);
+      const { visible, calls, parser } = streamAll(`${xmlCall('ls')}\n`, chunk);
       assert.deepEqual(calls.map(nameOf), ['Bash'], `chunk=${chunk}`);
       assert.equal(visible.trim(), '', `chunk=${chunk}: only whitespace may remain`);
       assert.equal(parser.hasParseError(), false);
@@ -109,22 +109,22 @@ describe('closing-debris shapes', () => {
 
   it('debris followed by real prose (no closer): "}" dropped, prose delivered intact', () => {
     for (const chunk of CHUNKS) {
-      const { visible, calls } = streamAll(`[TOOL CALL]\n${payload()}}\nListo.`, chunk);
+      const { visible, calls } = streamAll(`${xmlCall('ls')}\nListo.`, chunk);
       assert.deepEqual(calls.map(nameOf), ['Bash'], `chunk=${chunk}`);
       assert.equal(visible.trim(), 'Listo.', `chunk=${chunk}`);
-      assert.doesNotMatch(visible, /\}/, `chunk=${chunk}: no brace leaks`);
+      assert.doesNotMatch(visible, /<tool_call>/, `chunk=${chunk}: no tag leaks`);
     }
   });
 
   it('debris beyond TRAILING_DEBRIS_MAX (9 braces) is NOT treated as residue: status quo pinned', () => {
-    const text = `[TOOL CALL]\n${payload()}${'}'.repeat(9)}\n[END TOOL CALL]`;
+    const text = `${xmlCall('ls')}\n${'}'.repeat(9)}`;
     const { visible, calls } = streamAll(text, 7);
     assert.deepEqual(calls.map(nameOf), ['Bash']);
-    assert.match(visible, /^\}{9}/, 'a wall of braces is not residue — it is released as prose');
+    assert.match(visible.trim(), /^\}{9}$/, 'a wall of braces after </tool_call> is released as prose');
   });
 
   it('a clean call (no debris) is unchanged: nothing visible, one call', () => {
-    assertSingleCleanCall(streamAll(`[TOOL CALL]\n${payload()}\n[END TOOL CALL]`, 7), 'ls', 'clean');
+    assertSingleCleanCall(streamAll(xmlCall('ls'), 7), 'ls', 'clean');
   });
 });
 

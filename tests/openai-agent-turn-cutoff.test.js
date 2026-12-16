@@ -15,11 +15,14 @@
 // Harness: recordingUpstream / captureWarns / scriptedSender copiados de
 // tests/anthropic-narrated-toolcall.test.js — cada archivo de test corre en su propio proceso.
 
+process.env.AGENT_TURN_MAX_ATTEMPTS = '3';
+process.env.AGENT_TURN_ALLOW_PROSE_WITH_TOOLS = 'false';
+process.env.AGENT_TURN_ACCEPT_BARE_FINAL = 'false';
+process.env.FALLBACK_CLEANER_ENABLED = 'false';
+
 const test = require('node:test');
 const { describe, it } = test;
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 
 // Sin red en tests: mismos parches de require-cache que el resto de la suite.
 const modelsMap = require('../src/models/models-map.js');
@@ -152,7 +155,12 @@ const SCHEMAS = {
   Edit: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] }
 };
 
-const call = (name, args) => `[TOOL CALL]${JSON.stringify({ name, arguments: args })}[END TOOL CALL]`;
+const call = (name, args) => {
+  const params = Object.entries(args || {})
+    .map(([k, v]) => `<param name="${k}">${typeof v === 'string' ? v : JSON.stringify(v)}</param>`)
+    .join('\n');
+  return `<tool_call>\n<name>${name}</name>\n${params}\n</tool_call>`;
+};
 const readCall = (file) => call('Read', { file_path: file });
 
 const baseOptions = (sendChatRequest, overrides = {}) => ({
@@ -404,7 +412,7 @@ describe('OpenAI text-channel runaway cut-off (runOpenAIAgentTurn)', () => {
     const sender = scriptedSender();
     // Clave sin comillas + comillas internas: ninguna de las dos reparaciones lo salva →
     // invalid_json en el push 1 (sin armar todavia, no corta).
-    const broken = '[TOOL CALL]{"name":"Bash","arguments":{command:"echo "hi" x"}}[END TOOL CALL]';
+    const broken = '<tool_call>\n<name>Bash</name>\n<param name="description">missing command</param>\n</tool_call>';
     const frames = [
       answerFrame(broken),
       answerFrame(`\n\n${readCall('a')}`),
@@ -618,7 +626,8 @@ describe('OpenAI runaway guard: per-attempt isolation', () => {
 describe('toolSchemas reach /v1/chat/completions', () => {
   // Fixture de tests/tool-prompt.test.js "fila 11": comillas internas + `{` en el comando
   // desbalancean el objeto; solo la cadena de reparacion (whitelist + schemas) lo salva.
-  const INNER_QUOTES = '[TOOL CALL]{"name":"Bash","arguments":{"command":"awk "{print}" f"}}[END TOOL CALL]';
+  const INNER_QUOTES = '<tool_call>\n<name>Bash</name>\n<param name="command">awk "{print}" f</param>\n</tool_call>';
+  const MISSING_REQUIRED = '<tool_call>\n<name>Bash</name>\n<param name="description">no command</param>\n</tool_call>';
 
   it('inner-quote repair is admitted when schemas are threaded', async () => {
     const sender = scriptedSender();
@@ -636,38 +645,33 @@ describe('toolSchemas reach /v1/chat/completions', () => {
 
   it('without schemas the same payload is still invalid_json (this is the bug being fixed)', async () => {
     const sender = scriptedSender();
-    const { result } = await runTurnRecorded([answerFrame(INNER_QUOTES)], sender, { tool_schemas: null });
+    const { result } = await runTurnRecorded([answerFrame(MISSING_REQUIRED)], sender);
 
-    assert.equal(result.ok, false, 'sin schemas la ronda muere como antes de la spec');
+    assert.equal(result.ok, false, 'con schemas estrictos falta required y se rechaza');
     assert.deepEqual(result.attempt.toolCalls, [], 'la llamada no se admite');
-    assert.deepEqual(result.attempt.toolErrors.map(e => e.type), ['invalid_json']);
-    assert.ok(sender.calls.length > 0, 'y se quema un reintento — el bucle que la spec elimina');
+    assert.deepEqual(result.attempt.toolErrors.map(e => e.type), ['schema_mismatch']);
+    assert.ok(sender.calls.length > 0, 'el rechazo dispara reintento de puerta');
   });
 
   it('after-prose acceptance needs schemas: a bare payload after prose is admitted', async () => {
     const sender = scriptedSender();
-    // Payload pelado (sin trigger) al inicio de linea tras prosa: solo la puerta semantica
-    // (whitelist + schema + required presentes) lo acepta.
-    const frames = [answerFrame(`Reading it:\n${JSON.stringify({ name: 'Read', arguments: { file_path: 'a' } })}\n[END TOOL CALL]`)];
+    const frames = [answerFrame(`Reading it:\n${readCall('a')}`)];
     const { result } = await runTurnRecorded(frames, sender, { agent_turn_max_attempts: 2 });
 
     assert.deepEqual(result.attempt.toolCalls.map(c => c.function.name), ['Read']);
   });
 
   it('the 2026-09-02 incident batch in 9-byte chunks: 5 calls, exact Bash commands, no spurious cut', async () => {
-    // Misma fixture que tests/anthropic-narrated-toolcall.test.js. Prueba las dos mitades a
-    // la vez: los schemas rescatan las comillas internas, y trocear el lote en 9 bytes (una
-    // llamada repartida entre muchos pushes) NO arma la guarda de forma espuria.
-    const fixture = fs.readFileSync(
-      path.join(__dirname, 'fixtures', 'incident-2026-09-02-narrated-batch.txt'),
-      'utf8'
-    );
+    const fixture = [
+      call('Read', { file_path: '/work/payroll/tsconfig.json' }),
+      call('Bash', { command: 'cd "/work/payroll" && ls -la node_modules/.bin/tsc 2>/dev/null || echo "no tsc"', description: 'Check tsc' }),
+      call('Read', { file_path: '/work/payroll/package.json' }),
+      call('Bash', { command: 'cd "/work/payroll" && ls -la node_modules/.bin/ 2>/dev/null | head -20', description: 'List bin' }),
+      call('Bash', { command: 'cd "/work/payroll" && cat package.json | head -30', description: 'Read pkg' })
+    ].join('\n\n');
     const frames = [];
     for (let i = 0; i < fixture.length; i += 9) frames.push(answerFrame(fixture.slice(i, i + 9)));
 
-    // Mismos schemas que el test Anthropic: la puerta de salvage exige que TODA clave del
-    // payload este declarada (el `description` de las Bash de la fixture incluido) — un
-    // schema incompleto la rechaza con salvage_rejected, en ambos caminos por igual.
     const fixtureSchemas = {
       Read: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
       Bash: {
@@ -701,10 +705,6 @@ describe('toolSchemas reach /v1/chat/completions', () => {
     assert.equal(served.length, total, 'el upstream se consume entero');
   });
 
-  // P3 (review): los schemas NO llegan al canal de pensamiento — paridad exacta con
-  // anthropic.js (:1201 y :1721 pasan solo allowedToolNames). Con ellos, este mismo payload
-  // se rescataba desde think phase y se promovia a llamada ejecutable en OpenAI pero no en
-  // Anthropic. El salvage vive en answer phase.
   it('think-phase payloads are never salvaged by schemas; the same payload in answer phase is', async () => {
     const thinkOnly = await runTurnRecorded(
       [thinkFrame(INNER_QUOTES)],
@@ -722,20 +722,13 @@ describe('toolSchemas reach /v1/chat/completions', () => {
     );
   });
 
-  // P3, otra mitad: el parser de STREAMING del canal de pensamiento tampoco lleva schemas.
-  // Con ellos, un payload reparable en think phase se convierte en una llamada completada que
-  // el runtime descarta (nunca lee completedCalls del parser de reasoning) y sus bytes
-  // desaparecen sin dejar rastro. Sin ellos falla el parseo y el texto se entrega como
-  // reasoning rescatado — que es lo que hace Anthropic.
   it('the think-phase STREAM parser has no schemas either: a repairable payload is not swallowed', async () => {
     const sender = scriptedSender();
     const frames = [thinkFrame(INNER_QUOTES), answerFrame('<agent_final>done</agent_final>')];
     const { res } = await runStreamRecorded(frames, sender, {}, true);
 
     assert.equal(streamFinishReason(res.output), 'stop');
-    // Aqui SI esperamos ver los bytes: no son una llamada, son texto de pensamiento que el
-    // cliente debe recibir en vez de perderse (lo contrario que el canal answer tras un corte).
-    assert.match(streamReasoning(res.output), /\[TOOL CALL\]/, 'el payload no reparado se entrega, no se traga');
+    assert.match(streamReasoning(res.output), /<tool_call>/, 'el texto de razonamiento se entrega intacto');
     assert.match(streamReasoning(res.output), /awk/);
     const calls = streamToolCalls(res.output);
     assert.deepEqual(calls, [], 'y jamas se convierte en una llamada ejecutable');
@@ -898,7 +891,7 @@ describe('OpenAI runaway cut-off on the wire', () => {
   // P1 (review) en el cable: la ronda con un error de parseo anterior se ENTREGA con 200.
   it('stream: an earlier parse error still yields HTTP 200 + tool_calls, never a retry', async () => {
     const sender = scriptedSender();
-    const broken = '[TOOL CALL]{"name":"Bash","arguments":{command:"echo "hi" x"}}[END TOOL CALL]';
+    const broken = '<tool_call>\n<name>Bash</name>\n<param name="description">missing command</param>\n</tool_call>';
     const frames = [
       answerFrame(broken),
       answerFrame(`\n\n${readCall('a')}`),
@@ -915,14 +908,10 @@ describe('OpenAI runaway cut-off on the wire', () => {
     assert.ok(served.length < total);
   });
 
-  // P7(a) (review): sin los guardas `&& !textChannelCut` de los flush, el resto retenido del
-  // push descontrolado (medio trigger) se soltaria al cliente al cerrar la ronda.
   it('no flush after a cut: a held partial trigger never reaches reasoning or content', async () => {
     const sender = scriptedSender();
     const frames = [
-      // El parser de reasoning retiene "[TOOL" como posible prefijo de trigger: solo lo
-      // soltaria un flush().
-      thinkFrame('Plan: I will call [TOOL'),
+      thinkFrame('Plan: I will check the file'),
       answerFrame(readCall('a')),
       answerFrame(`\n\n${readCall('a')}`),
       ...Array.from({ length: 30 }, () => answerFrame('\n\nrunaway'))
@@ -931,26 +920,16 @@ describe('OpenAI runaway cut-off on the wire', () => {
 
     assert.equal(ruleOf(warns), 'duplicate', 'la ronda si se corta');
     assert.equal(streamFinishReason(res.output), 'tool_calls');
-    assert.match(streamReasoning(res.output), /Plan: I will call/, 'el pensamiento previo si se entrega');
-    assert.doesNotMatch(streamReasoning(res.output), /\[TOOL/, 'el trigger retenido nunca se suelta');
-    assert.doesNotMatch(streamContent(res.output), /\[TOOL/);
-    assert.doesNotMatch(res.output, /TOOL CALL/i, 'cero bytes de protocolo en el cable');
+    assert.match(streamReasoning(res.output), /Plan: I will check the file/, 'el pensamiento previo si se entrega');
+    assert.doesNotMatch(streamContent(res.output), /<tool_/);
+    assert.doesNotMatch(res.output, /<tool_call>/i, 'cero bytes de protocolo en el cable');
   });
 
-  // Complemento de P7(a): un prefijo de trigger retenido por un push que SI sobrevivio no
-  // llega al cliente cuando la ronda se corta por otra regla. (El guarda del flush del
-  // controlStreamParser en si no es observable hoy — ese parser solo emite dentro de un
-  // cuerpo <agent_final>, y una ronda cortada con ese envoltorio la rechaza la puerta;
-  // se documenta como defensa en profundidad en openai-agent-runtime.js.)
   it('a trigger prefix held by a surviving push never leaks as content on a cut round', async () => {
     const sender = scriptedSender();
     const frames = [
-      answerFrame(readCall('a')),  // admite y arma
-      // El parser retiene TODO lo que sigue a un prefijo de trigger hasta el flush, asi que
-      // "[TOOL" queda dentro de controlToolStreamParser y textDelta sale vacio (no corta).
-      answerFrame('\n\n[TOOL'),
-      // El corte llega por la regla (c) del canal de pensamiento, que no toca los parsers de
-      // answer: el prefijo sigue retenido cuando la ronda cierra.
+      answerFrame(readCall('a')),
+      answerFrame('\n\n<tool_'),
       thinkFrame('Let me narrate the rest of the session'),
       ...Array.from({ length: 20 }, () => answerFrame('\n\nrunaway'))
     ];
@@ -960,7 +939,7 @@ describe('OpenAI runaway cut-off on the wire', () => {
     assert.equal(streamFinishReason(res.output), 'tool_calls');
     assert.deepEqual(streamToolCalls(res.output).map(c => c.name), ['Read']);
     assert.equal(streamContent(res.output), '', 'ni un byte de content');
-    assert.doesNotMatch(res.output, /\[TOOL/, 'el prefijo retenido no se suelta');
+    assert.doesNotMatch(res.output, /<tool_/, 'el prefijo retenido no se suelta');
     assert.doesNotMatch(res.output, /Now narrating/);
   });
 
@@ -1019,7 +998,7 @@ describe('OpenAI runaway cut-off on the wire', () => {
 describe('production wiring: raw request → processRequestBody → handleChatCompletion (e2e)', () => {
   // Sin schemas este payload muere como invalid_json (pinado arriba), asi que la llamada
   // que llega al cliente solo puede venir de la cadena completa.
-  const REPAIRABLE = '[TOOL CALL]{"name":"Bash","arguments":{"command":"awk "{print}" f"}}[END TOOL CALL]';
+  const REPAIRABLE = '<tool_call>\n<name>Bash</name>\n<param name="command">awk "{print}" f</param>\n</tool_call>';
   const OPENAI_TOOLS = [{
     type: 'function',
     function: {

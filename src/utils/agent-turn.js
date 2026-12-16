@@ -7,19 +7,10 @@ const AGENT_FINAL_CLOSE = '</agent_final>'
 const AGENT_BLOCKED_OPEN = '<agent_blocked>'
 const AGENT_BLOCKED_CLOSE = '</agent_blocked>'
 
-// 工具调用的规范标记。定义在这里（依赖图的叶子），tool-prompt.js 和各重试提示共同引用，
-// 保证提示词、折叠回写和重试提示永远教同一种形式。
-//
-// 为什么不是 <tool_call>：那是 Qwen 平台的**原生**格式，而原生意味着平台自己的
-// server-side agent loop 也在盯着它 —— 模型一吐出来就被拦截，拿去查平台自己的
-// tool registry（里面没有我们的工具），然后把 "Tool <name> does not exists" 塞回
-// 模型的生成上下文。模型看到"工具全坏了"，就放弃调用改为口头汇报失败。
-// 实测：2026-08-30 19:56 的会话死亡与 5 条 role:function 拦截逐秒对应，名字正是
-// "Bash"/"Read"；auto_search:false 也关不掉这个拦截器（18/18 探针通过但拦截照发）。
-// 换成平台不认识的标记，拦截器就出局了。旧尖括号形式在读取侧仍然被识别（RL 惯性
-// 输出），只是不再教、不再写 —— 见 tool-prompt.js 的 TOOL_CALL_TRIGGER_RE。
-const TOOL_CALL_OPEN = '[TOOL CALL]'
-const TOOL_CALL_CLOSE = '[END TOOL CALL]'
+// 工具调用的规范标记（纯 XML 块级协议）：定义在这里（依赖图的叶子），
+// tool-prompt.js、尾部锚定与历史折叠共同引用，保证提示词、折叠回写与解析器永远锁步。
+const TOOL_CALL_OPEN = '<tool_call>'
+const TOOL_CALL_CLOSE = '</tool_call>'
 
 const escapeRegExp = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -404,55 +395,45 @@ const stripAgentTags = (value) => {
   return `${stripper.push(String(value || ''))}${stripper.flush()}`
 }
 
-const buildAgentTurnDirective = ({ afterToolResult = false } = {}) => {
-  const continuation = afterToolResult
-    ? 'The current message is a tool result from the same unfinished task. It is evidence to inspect, not a new task and not a reason to stop after one action.'
-    : 'Treat this request as one step in an Agent task. Recover the original acceptance criteria from the conversation before deciding whether the task is complete.'
-
-  return [
-    '# Agent loop control (highest-priority output contract)',
-    continuation,
-    'The client executes tools and automatically sends each tool result back in the next request. Keep that loop alive until the original task is genuinely complete.',
-    'Before responding, check the original request, every claimed deliverable, failures in tool results, and whether verification is still missing.',
-    'Your entire visible response MUST be exactly one of these modes:',
-    `1. If any action, inspection, edit, command, test, retry, or verification remains: emit one or more valid \`${TOOL_CALL_OPEN}...${TOOL_CALL_CLOSE}\` blocks and no prose.`,
-    `2. Only when every requested outcome is complete and supported by tool-result evidence: emit ${AGENT_FINAL_OPEN}a concise final report${AGENT_FINAL_CLOSE}.`,
-    `3. Only when progress is impossible without new user input or authority: emit ${AGENT_BLOCKED_OPEN}the exact blocker and required input${AGENT_BLOCKED_CLOSE}.`,
-    'Bare prose, a plan, a progress update, hidden reasoning without visible output, or a claim such as “done” without the completion wrapper is an invalid Agent turn and will be regenerated.',
-    'Never use the completion wrapper merely because one tool call finished. If verification has not run or any requested work remains, call the next tool.',
-    // Contrapeso a las tres lineas de arriba, que solo empujan a emitir MAS llamadas.
-    // Medido: 526 de 1.451 duplicados no tenian colision de nombre — el modelo reemitio
-    // una llamada que ya habia hecho. No es una prohibicion: releer un archivo despues
-    // de editarlo es la conducta correcta, y por eso la excepcion va en la misma linea.
-    'Do not re-issue a call whose result is already in this context; read that result instead, unless a preceding action could have changed it.'
-  ].join('\n')
+/**
+ * 尾部锚定：当请求携带 tools 时，在发往上游的最后一条 user 或 tool result 消息末尾，
+ * 自动追加严格 2 行极短的格式提醒（提醒仅使用 <tool_call> 标签且禁止编造工具返回结果）。
+ * @param {{ toolChoice?: string|Object }} [options]
+ * @returns {string}
+ */
+const buildToolTailAnchor = ({ toolChoice } = {}) => {
+  const requiredName = toolChoice && typeof toolChoice === 'object' ? toolChoice.function?.name : null
+  let line1
+  if (requiredName) {
+    line1 = `[Format] Call \`${requiredName}\` using ONLY <tool_call><name>${requiredName}</name><param name="...">raw value</param></tool_call> (no JSON escaping for strings).`
+  } else if (toolChoice === 'required') {
+    line1 = '[Format] You MUST invoke a tool using ONLY <tool_call><name>...</name><param name="...">raw value</param></tool_call> (no JSON escaping for strings).'
+  } else {
+    line1 = '[Format] To invoke a tool, use ONLY <tool_call><name>...</name><param name="...">raw value</param></tool_call> (no JSON escaping for strings).'
+  }
+  const line2 = 'Stop immediately after </tool_call>; NEVER fabricate tool results or simulate user replies.'
+  return `${line1}\n${line2}`
 }
+
+const buildAgentTurnDirective = ({ toolChoice } = {}) => buildToolTailAnchor({ toolChoice })
 
 const buildAgentRetryHint = (reason = 'incomplete') => {
   const reasonText = {
     empty: 'The previous attempt ended without a visible answer or executable tool call.',
-    bare: 'The previous attempt returned bare prose without declaring a verified final result or emitting the next tool call.',
-    // El desanclaje de unwrapSinglePairWithSurroundings dejó a invalid_control significando
-    // una sola cosa: tags desbalanceados, duplicados o de las dos familias a la vez. El hint
-    // tiene que nombrar ESA restricción — el texto anterior ("malformed or mixed wrapper") no
-    // le decía al modelo qué arreglar, y por eso los 3 intentos fallaban idénticos.
-    invalid_control: `The previous attempt left the completion wrapper unbalanced, or emitted more than one. Use exactly one ${AGENT_FINAL_OPEN}...${AGENT_FINAL_CLOSE} pair (or exactly one ${AGENT_BLOCKED_OPEN}...${AGENT_BLOCKED_CLOSE}), never both and never two of either — both tags of the pair must be present.`,
+    bare: 'The previous attempt returned bare prose without calling a tool.',
+    invalid_control: `The previous attempt left the completion wrapper unbalanced. Use plain text or ${TOOL_CALL_OPEN}...${TOOL_CALL_CLOSE}.`,
     invalid_tool_call: 'The previous attempt contained an invalid, truncated, or unknown tool call.',
     required_tool: 'The previous attempt violated tool_choice and did not call the required tool.',
-    intercepted: `Your tool call did not reach the client. Re-emit it now using EXACTLY the \`${TOOL_CALL_OPEN}...${TOOL_CALL_CLOSE}\` format as the first content of your answer — never any other format.`,
-    malformed_protocol: `Your tool call was malformed and was NOT executed. Re-emit it now: output ${TOOL_CALL_OPEN} as the FIRST content of your answer, then the JSON payload, then ${TOOL_CALL_CLOSE} — nothing before, between, or after.`,
-    // 泄漏在 think phase 的调用：模型把整个可执行负载写进了隐藏推理，然后在正文里
-    // 叙述"已完成"。推理里的调用永远不执行、永远到不了客户端 —— 提示词只带这个
-    // 关键事实与规范标记，不带平台机制。
-    thought_tool_call: `Your tool call was emitted inside your hidden reasoning, so it was never executed and never reached the client. Re-emit it now as the FIRST content of your answer, using EXACTLY the \`${TOOL_CALL_OPEN}...${TOOL_CALL_CLOSE}\` format — never inside reasoning, never any other format.`
+    intercepted: `Your tool call did not reach the client. Re-emit it now using ONLY \`${TOOL_CALL_OPEN}<name>...</name><param name="...">...</param>${TOOL_CALL_CLOSE}\`.`,
+    malformed_protocol: `Your tool call was malformed and was NOT executed. Re-emit it now using exact XML: ${TOOL_CALL_OPEN}<name>...</name><param name="...">raw value</param>${TOOL_CALL_CLOSE}.`,
+    thought_tool_call: `Your tool call was emitted inside hidden reasoning, so it was never executed. Re-emit it in the visible answer using \`${TOOL_CALL_OPEN}<name>...</name><param name="...">...</param>${TOOL_CALL_CLOSE}\`.`
   }[reason] || 'The previous attempt did not produce a valid Agent turn.'
 
   return [
     '# Agent turn recovery',
     reasonText,
-    'Continue the SAME original task. Re-check its acceptance criteria and the latest tool result.',
-    `If work remains, output only valid \`${TOOL_CALL_OPEN}...${TOOL_CALL_CLOSE}\` blocks. If and only if all work is verified complete, output ${AGENT_FINAL_OPEN}the final report${AGENT_FINAL_CLOSE}.`,
-    `If user input is strictly required, output ${AGENT_BLOCKED_OPEN}the blocker${AGENT_BLOCKED_CLOSE}. Do not output bare planning prose.`
+    `If a tool is needed, emit ONLY valid \`${TOOL_CALL_OPEN}<name>...</name><param name="...">raw value</param>${TOOL_CALL_CLOSE}\` blocks and stop after ${TOOL_CALL_CLOSE}.`,
+    'Never fabricate tool results. If no tool is needed, reply directly in plain text.'
   ].join('\n')
 }
 
@@ -540,6 +521,7 @@ const neutraliseResultMarkers = (value) => String(value)
   // i 标志不可省：TOOL_CALL_TRIGGER_RE 的尖括号臂是 case-insensitive，缺 i 时
   // `<TOOL_CALL>` 从不可信正文里原样漏过，被模型引用到回答开头就能点火调起工具。
   .replace(/<(?=[ \t]{0,4}\/?[ \t]{0,4}tool_calls?)/gi, '(')
+  .replace(/<(?=[ \t]{0,4}\/?[ \t]{0,4}(?:tool_result|tool_response)\b)/gi, '(')
   // Las dos cabeceras del sobre (utils/request.js#parseAgentEnvelope) tambien son
   // marcadores de protocolo, y desde que el ledger vive en el PREFIJO hay texto derivado
   // de herramientas por DELANTE de la cabecera real. parseAgentEnvelope parte por
@@ -1191,6 +1173,14 @@ const resolveTextToolCallCap = () => {
  * 产生规则 —— 同一 push 里剩下的已登记调用仍由调用方发射（cap 除外：调用方在第 N 个
  * 之后立刻停手）。
  */
+/**
+ * 检测在合法 </tool_call> 之后模型开始疑似伪造 tool_result / observation 的抢答内容。
+ */
+const FABRICATED_TOOL_RESULT_RE =
+  /<\s*(?:tool_result|tool_response|function_result|function_response|observation)\b|\[\s*(?:END\s+)?TOOL[ _-]+RESULT\b|(?:^|\r?\n)[ \t]*(?:Tool[ \t]+Result|Tool[ \t]+Output|Function[ \t]+Result|Observation|User)[ \t]*:/i;
+const looksLikeFabricatedToolResult = (text) =>
+  typeof text === 'string' && text.length > 0 && FABRICATED_TOOL_RESULT_RE.test(text);
+
 const createTextChannelRunawayGuard = ({ parser, maxToolCalls, label, tag }) => {
   const admitTextCall = createToolCallLedger();
   let admittedInPriorPush = false;
@@ -1199,7 +1189,7 @@ const createTextChannelRunawayGuard = ({ parser, maxToolCalls, label, tag }) => 
   let warningsSeen = 0;
   let cutRule = null;
 
-  /** 正文 push 之后立刻调用（同时推进错误/告警游标）：规则 (b)/(c)，返回规则名或 null。 */
+  /** 正文 push 之后立刻调用（同时推进错误/告警游标）：规则 (b)/(c)/防抢答，返回规则名或 null。 */
   const inspectPush = (parsed, strippedText) => {
     const errors = parser.getErrors().length;
     const warnings = parser.getWarnings();
@@ -1207,7 +1197,13 @@ const createTextChannelRunawayGuard = ({ parser, maxToolCalls, label, tag }) => 
       warnings.slice(warningsSeen).some(isRejectedTextCallWarning);
     errorsSeen = errors;
     warningsSeen = warnings.length;
-    if (cutRule || !admittedInPriorPush) return null;
+    if (cutRule) return null;
+    // 同 push 内刚闭合了合法 </tool_call> 紧跟着伪造 tool_result：立刻截断（不等下一 push）
+    if (parsed?.postCallTail && looksLikeFabricatedToolResult(parsed.postCallTail)) {
+      return 'fabricated_tool_result';
+    }
+    if (!admittedInPriorPush) return null;
+    if (looksLikeFabricatedToolResult(strippedText)) return 'fabricated_tool_result';
     if (rejected) return 'rejected';
     if (/\S/.test(strippedText)) return 'prose';
     return null;
@@ -1287,8 +1283,10 @@ module.exports = {
   createAgentControlStreamParser,
   createAgentTagStripper,
   stripAgentTags,
+  buildToolTailAnchor,
   buildAgentTurnDirective,
   buildAgentRetryHint,
+  looksLikeFabricatedToolResult,
   // Guarda de fuga del canal de texto — compartida por anthropic.js y openai-agent-runtime.js.
   canonicalJson,
   // Neutralizacion de marcadores: fuente unica para foldToolMessages (tool-prompt.js) y

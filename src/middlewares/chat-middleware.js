@@ -1,7 +1,11 @@
 const { generateUUID } = require('../utils/tools.js')
-const { isChatType, isThinkingEnabled, parserModel, parserMessages, extractMediaToFiles, harvestCurrentTurnMedia, attachMediaToLastMessage, willBeFolded } = require('../utils/chat-helpers.js')
+const {
+  isChatType, isThinkingEnabled, buildUpstreamFeatureConfig,
+  parserModel, parserMessages, extractMediaToFiles,
+  harvestCurrentTurnMedia, attachMediaToLastMessage, willBeFolded
+} = require('../utils/chat-helpers.js')
 const { buildToolSystemPrompt, foldToolMessages } = require('../utils/tool-prompt.js')
-const { buildAgentTurnDirective, buildToolHistoryLedger, extractHistoryToolCalls } = require('../utils/agent-turn.js')
+const { buildToolTailAnchor, buildToolHistoryLedger, extractHistoryToolCalls } = require('../utils/agent-turn.js')
 const { logger } = require('../utils/logger')
 const { mapIncomingModel } = require('../utils/model-map.js')
 
@@ -117,8 +121,21 @@ const processRequestBody = async (req, res, next) => {
     // OpenAI 允许请求同时携带 tools 和 tool_choice="none"。这种请求必须走普通
     // 文本完成路径，不能注入工具协议或启用严格 Agent 回合门禁。
     const hasTools = shouldEnableToolRuntime(tools, chatType, tool_choice)
+    const { featureConfig, disableWebTools } = buildUpstreamFeatureConfig({
+      thinkingConfig,
+      chatType,
+      hasTools,
+      model,
+      requestBody: req.body
+    })
+    body.messages[0].feature_config = featureConfig
     const originalLastMessage = Array.isArray(messages) ? messages[messages.length - 1] : null
-    const afterToolResult = ['tool', 'function'].includes(String(originalLastMessage?.role || '').toLowerCase())
+    const originalLastRole = String(originalLastMessage?.role || '').toLowerCase()
+    const shouldAppendTailAnchor = !originalLastMessage || ['user', 'tool', 'function'].includes(originalLastRole)
+    // 保留原始消息与工具列表引用供 chat.js 构造前缀缓存键（不破坏超长上下文前缀复用）
+    req.original_messages = Array.isArray(messages) ? messages : []
+    req.original_tools = Array.isArray(tools) ? tools : []
+    req.original_user = req.body.user
     // 当前回合的图片几乎从来不在最后一条消息上：真实客户端会在图片后面再补一条纯文本
     // 消息（OpenClaw 的 OPENCLAW_INTERNAL_CONTEXT，Claude Code 的 `[Image: source: …]`），
     // 而 parserMessages 只上传最后一条的媒体。先收上来，折叠完再挂回去。
@@ -173,6 +190,7 @@ const processRequestBody = async (req, res, next) => {
       // last-wins invalidaria silenciosamente la primera.
       const toolSchemas = Object.create(null)
       const seenToolNames = new Set()
+      const duplicatedToolNames = new Set()
       for (const tool of tools) {
         const name = tool?.function?.name
         if (typeof name !== 'string' || name.length === 0) continue
@@ -181,6 +199,7 @@ const processRequestBody = async (req, res, next) => {
         // VISTOS, no sobre las entradas: si la primera declaracion se salto por schema
         // inservible, la segunda tampoco puede reclamar el nombre.
         if (seenToolNames.has(name)) {
+          duplicatedToolNames.add(name)
           delete toolSchemas[name]
           continue
         }
@@ -193,6 +212,9 @@ const processRequestBody = async (req, res, next) => {
         // argumentos arbitrarios sin validar.
         if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) continue
         toolSchemas[name] = parameters
+      }
+      if (duplicatedToolNames.size > 0) {
+        Object.defineProperty(toolSchemas, '__duplicated__', { value: duplicatedToolNames, enumerable: false })
       }
       req.tool_schemas = toolSchemas
     } else {
@@ -246,13 +268,15 @@ const processRequestBody = async (req, res, next) => {
     const { content: envelopeContent, files: envelopeFiles } = splitsMediaToFiles
       ? extractMediaToFiles(lastMessage.content || '')
       : { content: lastMessage.content || '', files: [] }
+    const effectiveChatType = disableWebTools ? 't2t' : chatType
     body.messages[0].role = lastMessage.role || 'user'
     body.messages[0].content = envelopeContent
     // files 的键位在上面的信封字面量里（对齐 React UI 的键顺序，别挪），这里只填内容。
     body.messages[0].files.push(...envelopeFiles)
-    body.messages[0].chat_type = chatType
-    body.messages[0].sub_chat_type = chatType
-    body.messages[0].feature_config.thinking_enabled = thinkingConfig.thinking_enabled
+    body.messages[0].chat_type = effectiveChatType
+    body.messages[0].sub_chat_type = effectiveChatType
+    body.messages[0].extra = { meta: { subChatType: effectiveChatType } }
+    body.messages[0].feature_config = featureConfig
 
     // 工具提示词拼接到用户消息内容上
     if (hasTools && toolSystemPrompt) {
@@ -260,16 +284,6 @@ const processRequestBody = async (req, res, next) => {
         body.messages[0].content,
         lastMessage.role || 'user'
       )
-      // Orden fijo en ambos caminos: toolPrompt -> ledger -> envelope -> directive. El
-      // ledger va pegado al protocolo porque es parte del contrato de herramientas (sin el
-      // protocolo delante seria una lista de ordinales sueltos), y delante de la historia
-      // que documenta. Vive en el prefijo, fuera del bloque de historia, donde se recortaria
-      // justo en las conversaciones largas, que son las que repiten llamadas.
-      //
-      // Estar en el prefijo NO lo pone a salvo: en una peticion externalizada el prefijo se
-      // retiene inline recortado por cabeza y cola, y el bloque perdia ahi sus entradas mas
-      // NUEVAS. buildBudgetedAgentPrompt (utils/request.js) lo separa y lo recorta aparte,
-      // reconociendolo por sus dos primeras lineas; tiene que ir AL FINAL del prefijo.
       const toolPrefix = [toolSystemPrompt, toolHistoryLedger].filter(Boolean).join('\n\n')
       const msgContent = body.messages[0].content
       if (typeof msgContent === 'string') {
@@ -283,16 +297,19 @@ const processRequestBody = async (req, res, next) => {
         }
       }
 
-      const turnDirective = buildAgentTurnDirective({ afterToolResult })
-      const directedContent = body.messages[0].content
-      if (typeof directedContent === 'string') {
-        body.messages[0].content = `${directedContent}\n\n${turnDirective}`
-      } else if (Array.isArray(directedContent)) {
-        const textIdx = directedContent.findIndex(c => c?.type === 'text')
-        if (textIdx >= 0) {
-          directedContent[textIdx].text = `${directedContent[textIdx].text || ''}\n\n${turnDirective}`
-        } else {
-          directedContent.unshift({ type: 'text', text: turnDirective })
+      // 尾部锚定：仅在最后一条原始消息为 user 或 tool/function result 时追加 2 行极短格式提醒
+      if (shouldAppendTailAnchor) {
+        const tailAnchor = buildToolTailAnchor({ toolChoice: tool_choice })
+        const directedContent = body.messages[0].content
+        if (typeof directedContent === 'string') {
+          body.messages[0].content = `${directedContent}\n\n${tailAnchor}`
+        } else if (Array.isArray(directedContent)) {
+          const textIdx = directedContent.findIndex(c => c?.type === 'text')
+          if (textIdx >= 0) {
+            directedContent[textIdx].text = `${directedContent[textIdx].text || ''}\n\n${tailAnchor}`
+          } else {
+            directedContent.unshift({ type: 'text', text: tailAnchor })
+          }
         }
       }
     }
@@ -300,10 +317,10 @@ const processRequestBody = async (req, res, next) => {
     // 保存完整消息历史供下游使用（用于多轮对话上下文）
     req.parsed_messages = parsedMessages
     req.enable_thinking = thinkingConfig.thinking_enabled
-    req.enable_web_search = chatType === 'search' ? true : false
+    req.enable_web_search = effectiveChatType === 'search'
 
     // 顶层 chat_type 供路由选择器使用 (selectChatCompletion)
-    body.chat_type = chatType
+    body.chat_type = effectiveChatType
 
     // 处理图片尺寸
     if (size) {

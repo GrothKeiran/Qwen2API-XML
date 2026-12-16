@@ -8,6 +8,7 @@
 // Los parches de require-cache van ANTES de requerir el controller: chat-helpers y
 // anthropic.js capturan estas funciones por destructuring en su primer require.
 process.env.AGENT_TURN_MAX_ATTEMPTS = '2';
+process.env.FALLBACK_CLEANER_ENABLED = 'false';
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
@@ -29,7 +30,8 @@ requestModule.sendChatRequest = async () => ({
 const { handleAnthropicMessages } = require('../src/controllers/anthropic.js');
 
 const INCIDENT3_CMD = 'find /Users/pedro/Documents/git/Prueba/payroll/_bmad-output/planning-artifacts/architecture-Español-2026-09-01 -type f 2>/dev/null';
-const INCIDENT3 = `[TOOL_CALL]Bash{command:${INCIDENT3_CMD}", "description": "List files"}}\n[END TOOL CALL]\n`;
+const INCIDENT3 = `<tool_call>\n<name>Bash</name>\n<param name="command">${INCIDENT3_CMD}</param>\n<param name="description">List files</param>\n</tool_call>\n`;
+const AMBIGUOUS_SCHEMA_BAD_CALL = `<tool_call>\n<name>Bash</name>\n<param name="description">Missing required command</param>\n</tool_call>\n`;
 
 const answerFrame = (content) => `data: ${JSON.stringify({
   choices: [{ delta: { phase: 'answer', content }, finish_reason: null }]
@@ -82,7 +84,7 @@ describe('production wiring: Anthropic request → toolSchemas → salvage gate 
   });
 
   it('a duplicated tool name disables its schema — ambiguous ⇒ no salvage (fail closed)', async () => {
-    upstreamFactory = () => Readable.from([answerFrame(INCIDENT3), STOP]);
+    upstreamFactory = () => Readable.from([answerFrame(AMBIGUOUS_SCHEMA_BAD_CALL), STOP]);
     // Orden deliberado: el duplicado PERMISIVO va al final — un last-wins dejaria
     // pasar el salvage con su schema y este test lo cazaria; fail-closed no abona
     // ninguno de los dos.
@@ -98,7 +100,7 @@ describe('production wiring: Anthropic request → toolSchemas → salvage gate 
     const res = createRes();
     await handleAnthropicMessages(req, res);
 
-    // Sin schema unico no hay abono: el span cae a truncated_tool_call y el turno
+    // Sin schema unico no hay abono: el span cae a error de schema y el turno
     // (sin prosa, con errores) termina en 502 — jamas un tool_use por schema ambiguo.
     const uses = (res.body?.content || []).filter(b => b.type === 'tool_use');
     assert.equal(uses.length, 0, 'an ambiguous schema must never gate a salvage through');

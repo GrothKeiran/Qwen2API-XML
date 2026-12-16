@@ -2,6 +2,7 @@
 // node --test runs each file in its own process, so this cannot leak.
 // The config clamps this to [2, 6]; 3 keeps the exhaustion test short.
 process.env.AGENT_TURN_MAX_ATTEMPTS = '3';
+process.env.FALLBACK_CLEANER_ENABLED = 'false';
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');

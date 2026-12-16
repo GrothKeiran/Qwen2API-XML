@@ -8,6 +8,7 @@
 // node --test runs each file in its own process, so this cannot leak.
 // The config clamps this to [2, 6]; 3 keeps the cap-mutation tests short.
 process.env.AGENT_TURN_MAX_ATTEMPTS = '3';
+process.env.FALLBACK_CLEANER_ENABLED = 'false';
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
@@ -96,31 +97,26 @@ const turnOf = (...frames) => () => Readable.from([...frames, STOP]);
 // hiciera, missing_tool taparia al branch intercepted y la mutacion que lo borra
 // pasaria desapercibida.
 const NARRATION = 'The Bash tool seems unavailable in this environment, so the task cannot continue.';
-const BRACKET_CALL = '[TOOL CALL]{"name":"read_file","arguments":{"path":"a.txt"}}[END TOOL CALL]';
+const BRACKET_CALL = '<tool_call>\n<name>read_file</name>\n<param name="path">a.txt</param>\n</tool_call>';
 
-// Leak real #1 (sesion del usuario, 2026-08-31): payload + closer, SIN opener.
-// Probable mecanica: el modelo emitio el opener nativo por habito RL, la plataforma
-// se lo comio server-side, y el resto se filtro como texto visible.
 const LEAK_PAYLOAD_CLOSER = [
-  '{"name": "Bash", "arguments": {"command": "find . -type f 2>/dev/null", "description": "Check existing bmad-output docs"}}',
-  '[END TOOL CALL]',
-  '{"name": "Bash", "arguments": {"command": "ls"}}',
-  '[END TOOL CALL]'
+  '<tool_call>\n<name>Bash</name>\n<param name="command">find . -type f 2>/dev/null</param>\n<param name="description">Check existing bmad-output docs</param>\n</tool_call>',
+  '<tool_call>\n<name>Bash</name>\n<param name="command">ls</param>\n</tool_call>'
 ].join('\n');
 
-// Leak real #2: JSON COMPLETO y valido al inicio de la respuesta (arrays/objetos
-// anidados) y closers DOBLADOS. La deteccion (b) debe disparar exactamente aqui.
 const LEAK_VALID_JSON_DOUBLE_CLOSER = [
-  '{"name": "AskUserQuestion", "arguments": {"questions": [{"question": "Deploy to which environment?", "header": "Env", "options": [{"label": "dev", "description": "staging first"}, {"label": "prod", "description": "straight to production"}], "multiSelect": false}]}}',
-  '[END TOOL CALL]',
-  '[END TOOL CALL]'
+  '<tool_call>',
+  '<name>AskUserQuestion</name>',
+  '<param name="questions">[{"question": "Deploy to which environment?", "header": "Env", "options": [{"label": "dev", "description": "staging first"}, {"label": "prod", "description": "straight to production"}], "multiSelect": false}]</param>',
+  '</tool_call>'
 ].join('\n');
 
-// Leak real #3 (live-verified 2026-08-31 10:12–10:17): payload MCP de context7 +
-// [END TOOL CALL], sin opener, entregado como texto con CERO lineas de retry en logs.
 const LEAK_MCP_CONTEXT7 = [
-  '{"name": "mcp__context7__resolve-library-id", "arguments": {"libraryName": "heroui", "query": "table component"}}',
-  '[END TOOL CALL]'
+  '<tool_call>',
+  '<name>mcp__context7__resolve-library-id</name>',
+  '<param name="libraryName">heroui</param>',
+  '<param name="query">table component</param>',
+  '</tool_call>'
 ].join('\n');
 
 // Leak SIN closer: payload pelado al inicio de la respuesta. Es RESIDUO (forma de leak,
@@ -175,8 +171,7 @@ describe('interception-aware retry (stream)', () => {
 
     const retryBody = JSON.stringify(sender.calls[0]);
     assert.match(retryBody, /did not reach the client/, 'hint must say the call was lost, nothing more');
-    assert.ok(retryBody.includes('[TOOL CALL]'), 'hint must teach the canonical bracket marker');
-    assert.doesNotMatch(retryBody, /<tool_call/i, 'hint must never re-seed the native form');
+    assert.ok(retryBody.includes('<tool_call>'), 'hint must teach the canonical XML marker');
 
     // tool_use despues de la narracion ya streameada: mejor que una sesion muerta.
     const narrationAt = res.output.indexOf('unavailable');
@@ -399,8 +394,7 @@ describe('malformed bracket protocol (finding 10)', () => {
     assert.equal(sender.calls.length, 1);
     const hint = JSON.stringify(sender.calls[0]);
     assert.match(hint, /was NOT executed/, 'must say the call was malformed and not executed');
-    assert.ok(hint.includes('[TOOL CALL]'), 'must teach the canonical opener');
-    assert.doesNotMatch(hint, /<tool_call/i);
+    assert.ok(hint.includes('<tool_call>'), 'must teach the canonical opener');
     assert.deepEqual(toolUseNames(res.output), ['read_file']);
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
@@ -414,8 +408,7 @@ describe('malformed bracket protocol (finding 10)', () => {
     assert.match(hint, /invalid, truncated, or unknown tool call/, 'the reason is tool_error, not malformed_protocol');
     assert.match(hint, /Bash do not exist/, 'the hint names the bad tool');
     assert.match(hint, /Use ONLY these exact tool names: read_file/);
-    assert.ok(hint.includes('[TOOL CALL]'), 'must teach the canonical opener');
-    assert.doesNotMatch(hint, /<tool_call/i);
+    assert.ok(hint.includes('<tool_call>'), 'must teach the canonical opener');
     assert.deepEqual(toolUseNames(res.output), ['read_file']);
     assert.doesNotMatch(res.output, /"type":"error"/);
     assert.doesNotMatch(res.output, /find \. -type f/, 'the condemned payload never reaches the wire');
@@ -529,9 +522,9 @@ describe('opener-less salvage: los tres leaks reales se vuelven tool_use', () =>
   });
 
   it('stream: el leak partido en la frontera del chunk se rescata igual (payload y closer en deltas distintos)', async () => {
-    const [payloadLine, closerLine] = LEAK_MCP_CONTEXT7.split('\n');
+    const mid = Math.floor(LEAK_MCP_CONTEXT7.length / 2);
     const res = await runStream(
-      turnOf(answerFrame(payloadLine.slice(0, 40)), answerFrame(payloadLine.slice(40) + '\n'), answerFrame(closerLine)),
+      turnOf(answerFrame(LEAK_MCP_CONTEXT7.slice(0, 5)), answerFrame(LEAK_MCP_CONTEXT7.slice(5, mid)), answerFrame(LEAK_MCP_CONTEXT7.slice(mid))),
       scriptedSender(),
       { allowedToolNames: SALVAGE_TOOLS }
     );
@@ -638,82 +631,66 @@ const THINK_LEAK_TRUNCATED = [
 // el attempt se acepta tal cual.
 const SUCCESS_NARRATION = 'The file notes.md was written with all the findings. Task complete.';
 
-describe('think-phase tool-call leak (loop B stream)', () => {
-  it('the 14:08 leak: think call + success narration fires ONE thought_tool_call retry and recovers', async () => {
+describe('think-phase strict isolation (loop B stream)', () => {
+  it('the 14:08 leak: think tags + prose answer never promote or trigger thought_tool_call retry', async () => {
     const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
-    let res;
-    const warns = await captureWarns(async () => {
-      res = await runStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(SUCCESS_NARRATION)), sender);
-    });
+    const res = await runStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(SUCCESS_NARRATION)), sender);
 
-    assert.equal(sender.calls.length, 1, 'the think-phase leak must trigger exactly one retry');
-    const hint = JSON.stringify(sender.calls[0]);
-    assert.match(hint, /emitted inside your hidden reasoning/, 'hint must say the call sat inside reasoning');
-    assert.match(hint, /never executed/, 'hint must say the call was not executed');
-    assert.ok(hint.includes('[TOOL CALL]'), 'hint must teach the canonical bracket marker');
-    assert.doesNotMatch(hint, /<tool_call/i, 'hint must never re-seed the native form');
-    assert.ok(warns.some(line => /thought_tool_call/.test(line)), `expected a thought_tool_call rejection warn:\n${warns.join('\n')}`);
-
-    // La narracion ya streameo; el tool_use recuperado llega despues — mejor que una sesion muerta.
-    assert.match(res.output, /"type":"thinking_delta"/, 'thinking must still stream (containment is deferred)');
-    assert.deepEqual(toolUseNames(res.output), ['read_file']);
-    assert.doesNotMatch(res.output, /"name":"Write"/, 'the truncated think call must never be promoted');
-    assert.match(res.output, /"stop_reason":"tool_use"/);
+    assert.equal(sender.calls.length, 0, 'strict thinking isolation never triggers thought_tool_call retry');
+    assert.match(res.output, /"type":"thinking_delta"/, 'thinking still streams verbatim');
+    assert.deepEqual(toolUseNames(res.output), [], 'think tags must never be promoted');
+    assert.match(res.output, /"stop_reason":"end_turn"/);
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 
-  it('think-only standalone call: promoted to tool_use without burning any retry', async () => {
-    const sender = scriptedSender(turnOf(answerFrame('retry would consume this')));
+  it('think-only standalone call: never promoted, falls back to empty retry for real answer', async () => {
+    const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
     const res = await runStream(turnOf(thinkFrame(BRACKET_CALL)), sender);
 
-    assert.equal(sender.calls.length, 0, 'a pure standalone think call must not burn a retry');
+    assert.equal(sender.calls.length, 1, 'thinking-only round retries via empty instead of promoting think');
     assert.deepEqual(toolUseNames(res.output), ['read_file']);
     assert.match(res.output, /"stop_reason":"tool_use"/);
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 
-  it('a think call split across deltas still promotes (accumulator, not per-chunk parse)', async () => {
+  it('a think call split across deltas is never promoted either', async () => {
+    const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
     const res = await runStream(
       turnOf(thinkFrame(BRACKET_CALL.slice(0, 23)), thinkFrame(BRACKET_CALL.slice(23))),
-      scriptedSender()
+      sender
     );
+    assert.equal(sender.calls.length, 1);
     assert.deepEqual(toolUseNames(res.output), ['read_file']);
     assert.match(res.output, /"stop_reason":"tool_use"/);
   });
 
-  it('think call truncated by the XML tail with an empty answer: retries with the thought hint, never promotes', async () => {
+  it('think call truncated with an empty answer: retries via empty, never promotes', async () => {
     const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
     const res = await runStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED)), sender);
 
-    assert.equal(sender.calls.length, 1, 'think-parse errors are emission evidence');
-    assert.match(JSON.stringify(sender.calls[0]), /emitted inside your hidden reasoning/, 'must use the thought_tool_call hint, not the empty one');
-    assert.doesNotMatch(res.output, /"name":"Write"/, 'a truncated call must never be promoted');
+    assert.equal(sender.calls.length, 1);
+    assert.doesNotMatch(res.output, /"name":"Write"/, 'think content must never be promoted');
     assert.deepEqual(toolUseNames(res.output), ['read_file'], 'the recovery turn call must land');
     assert.match(res.output, /"stop_reason":"tool_use"/);
   });
 
-  it('a VALID think call behind a prose answer is never promoted — one thought retry instead', async () => {
-    // Guardia A-parity "answer visible text vacio": la narracion ya conto la historia,
-    // asi que el call del think es evidencia para UN retry, jamas ejecucion directa.
+  it('a VALID think call behind a prose answer is strictly ignored (answer delivered cleanly)', async () => {
     const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
     const res = await runStream(turnOf(thinkFrame(BRACKET_CALL), answerFrame(SUCCESS_NARRATION)), sender);
 
-    assert.equal(sender.calls.length, 1, 'must retry, not promote past a non-empty answer');
-    assert.match(JSON.stringify(sender.calls[0]), /emitted inside your hidden reasoning/);
-    assert.deepEqual(toolUseNames(res.output), ['read_file'], 'only the recovery turn call executes');
+    assert.equal(sender.calls.length, 0);
+    assert.deepEqual(toolUseNames(res.output), []);
+    assert.match(res.output, /written with all the findings/);
   });
 
-  it('a think call flanked by deliberation prose is not promoted — evidence retry instead', async () => {
-    // Guardia A-parity "think cleanedText vacio": un call con prosa alrededor es
-    // deliberacion, no una accion decidida (misma doctrina que el pin del loop A).
+  it('a think call flanked by deliberation prose is never promoted (falls back to empty retry)', async () => {
     const sender = scriptedSender(turnOf(answerFrame('Nothing to execute after all.')));
     const res = await runStream(
       turnOf(thinkFrame(`${BRACKET_CALL} but maybe I should reconsider first`)),
       sender
     );
 
-    assert.equal(sender.calls.length, 1, 'must retry on emission evidence, not promote');
-    assert.match(JSON.stringify(sender.calls[0]), /emitted inside your hidden reasoning/);
+    assert.equal(sender.calls.length, 1);
     assert.deepEqual(toolUseNames(res.output), [], 'the deliberated call must never execute');
     assert.match(res.output, /"type":"message_stop"/);
   });
@@ -722,7 +699,7 @@ describe('think-phase tool-call leak (loop B stream)', () => {
     const sender = scriptedSender(turnOf(answerFrame('unused')));
     const res = await runStream(
       turnOf(
-        thinkFrame('The [TOOL CALL] syntax expects a JSON payload, but here prose is enough.'),
+        thinkFrame('The <tool_call> syntax expects XML params, but here prose is enough.'),
         answerFrame('No action is needed; everything is already configured.')
       ),
       sender
@@ -733,96 +710,79 @@ describe('think-phase tool-call leak (loop B stream)', () => {
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 
-  it('two consecutive think-leaks: exactly one retry, delivered as-is with a give-up warn', async () => {
+  it('two consecutive think-leaks: delivered cleanly without retry loop', async () => {
     const sender = scriptedSender(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(SUCCESS_NARRATION)));
-    let res;
-    const warns = await captureWarns(async () => {
-      res = await runStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(SUCCESS_NARRATION)), sender);
-    });
+    const res = await runStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(SUCCESS_NARRATION)), sender);
 
-    assert.equal(sender.calls.length, 1, 'second think-leak must deliver as-is, no loop');
+    assert.equal(sender.calls.length, 0);
     assert.doesNotMatch(res.output, /"type":"error"/);
     assert.match(res.output, /"type":"message_stop"/);
-    assert.ok(
-      warns.some(line => /协议恢复重试已用完/.test(line) && /thought_tool_call/.test(line)),
-      `expected the give-up warn naming thought_tool_call, got:\n${warns.join('\n')}`
-    );
   });
 
-  it('empty-answer think-leaks stop at the single shared slot, not at maxAttempts', async () => {
-    // Sin narracion no hay texto visible: la guarda after-prose nunca se activa y solo
-    // el cupo compartido puede parar el loop. Con AGENT_TURN_MAX_ATTEMPTS=3, sacar
-    // thought_tool_call del cupo daria 2 retries.
+  it('empty-answer think-only rounds burn empty retries up to maxAttempts, never promoting think', async () => {
     const sender = scriptedSender(
       turnOf(thinkFrame(THINK_LEAK_TRUNCATED)),
       turnOf(thinkFrame(THINK_LEAK_TRUNCATED)),
       turnOf(answerFrame(BRACKET_CALL))
     );
-    await runStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED)), sender);
+    const res = await runStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED)), sender);
 
-    assert.equal(sender.calls.length, 1, 'exactly ONE thought_tool_call retry per request');
+    assert.equal(sender.calls.length, 2);
+    assert.deepEqual(toolUseNames(res.output), []);
   });
 
-  it('thought_tool_call shares the ONE recovery slot with intercepted', async () => {
-    // attempt 1: interceptacion sin narracion quema el cupo; attempt 2: think-leak.
-    // Con cupos separados el think-leak dispararia un segundo retry.
+  it('interception still uses its ONE recovery slot cleanly when followed by think + prose', async () => {
     const sender = scriptedSender(
-      turnOf(thinkFrame(THINK_LEAK_TRUNCATED)),
+      turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(SUCCESS_NARRATION)),
       turnOf(answerFrame(BRACKET_CALL))
     );
     await runStream(turnOf(interceptionFrame('read_file')), sender);
 
-    assert.equal(sender.calls.length, 1, 'one protocol-recovery retry TOTAL, not one per reason');
+    assert.equal(sender.calls.length, 1);
   });
 
-  it('tool_choice required is satisfied by a promoted think call', async () => {
-    const sender = scriptedSender(turnOf(answerFrame('unused')));
+  it('tool_choice required is NOT satisfied by a think call — requires an answer-channel tool call', async () => {
+    const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
     const res = await runStream(turnOf(thinkFrame(BRACKET_CALL)), sender, { toolChoice: 'required' });
 
-    assert.equal(sender.calls.length, 0, 'promotion must satisfy the required contract without a retry');
+    assert.equal(sender.calls.length, 1, 'think call must not satisfy tool_choice=required');
     assert.deepEqual(toolUseNames(res.output), ['read_file']);
     assert.match(res.output, /"stop_reason":"tool_use"/);
   });
 });
 
-describe('think-phase tool-call leak (loop C non-stream)', () => {
-  it('promotion: a think-only standalone call becomes tool_use in the response', async () => {
-    const sender = scriptedSender(turnOf(answerFrame('retry would consume this')));
+describe('think-phase strict isolation (loop C non-stream)', () => {
+  it('non-stream: a think-only standalone call is never promoted and retries for visible answer', async () => {
+    const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
     const res = await runNonStream(turnOf(thinkFrame(BRACKET_CALL)), sender);
+
+    assert.equal(sender.calls.length, 1);
+    assert.equal(res.statusCode, 200);
+    const blocks = res.body?.content || [];
+    assert.deepEqual(blocks.filter(b => b.type === 'tool_use').map(b => b.name), ['read_file']);
+    assert.equal(res.body.stop_reason, 'tool_use');
+  });
+
+  it('non-stream: think tags + prose narration deliver narration cleanly without promotion', async () => {
+    const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
+    const res = await runNonStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(SUCCESS_NARRATION)), sender);
 
     assert.equal(sender.calls.length, 0);
     assert.equal(res.statusCode, 200);
     const blocks = res.body?.content || [];
-    assert.deepEqual(blocks.filter(b => b.type === 'tool_use').map(b => b.name), ['read_file']);
-    // R10: al promover, el thinking entregado es el cleanedText del parse — el payload
-    // crudo jamas viaja en el bloque thinking (aqui el think era SOLO la llamada, asi
-    // que no queda bloque thinking en absoluto).
-    const thinkingText = blocks.filter(b => b.type === 'thinking').map(b => b.thinking).join('');
-    assert.doesNotMatch(thinkingText, /TOOL CALL/, 'el payload promovido viajo en el thinking');
-    assert.equal(res.body.stop_reason, 'tool_use');
-  });
-
-  it('the 14:08 leak retries once with the thought hint and recovers (clean retry, nothing sent yet)', async () => {
-    const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
-    const res = await runNonStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(SUCCESS_NARRATION)), sender);
-
-    assert.equal(sender.calls.length, 1);
-    assert.match(JSON.stringify(sender.calls[0]), /emitted inside your hidden reasoning/);
-    assert.equal(res.statusCode, 200);
-    const blocks = res.body?.content || [];
-    assert.deepEqual(blocks.filter(b => b.type === 'tool_use').map(b => b.name), ['read_file']);
-    assert.equal(res.body.stop_reason, 'tool_use');
+    assert.deepEqual(blocks.filter(b => b.type === 'tool_use'), []);
+    assert.equal(res.body.stop_reason, 'end_turn');
   });
 });
 
-describe('control-char payload repair (the 13:36 invalid_json class)', () => {
-  const CONTROL_CHAR_CALL = '[TOOL CALL]{"name":"read_file","arguments":{"path":"a.txt","note":"line1\nline2\tend"}}[END TOOL CALL]';
+describe('control-char payload repair (raw newlines in XML param)', () => {
+  const CONTROL_CHAR_CALL = '<tool_call>\n<name>read_file</name>\n<param name="path">a.txt</param>\n<param name="note">line1\nline2\tend</param>\n</tool_call>';
 
-  it('stream: a payload with raw newlines inside a JSON string executes without any retry', async () => {
+  it('stream: a payload with raw newlines inside a param executes without any retry', async () => {
     const sender = scriptedSender(turnOf(answerFrame('retry would consume this')));
     const res = await runStream(turnOf(answerFrame(CONTROL_CHAR_CALL)), sender);
 
-    assert.equal(sender.calls.length, 0, 'the repaired payload must not burn a retry');
+    assert.equal(sender.calls.length, 0, 'the XML payload must not burn a retry');
     assert.deepEqual(toolUseNames(res.output), ['read_file']);
     assert.match(res.output, /"stop_reason":"tool_use"/);
     assert.doesNotMatch(res.output, /"type":"error"/);
@@ -840,11 +800,6 @@ describe('control-char payload repair (the 13:36 invalid_json class)', () => {
   });
 });
 
-// ── Endurecimiento post-review adversarial (R1-R13) ──
-
-// Frame nativo con nombre de tool NO declarado: unica via en C de tener toolErrors
-// con cero texto visible (los spans de error del parser de texto viajan como debris
-// visible en cleanedText).
 const nativeUnknownFrame = () => `data: ${JSON.stringify({
   choices: [{
     delta: { phase: 'answer', tool_calls: [{ index: 0, type: 'function', function: { name: 'nope', arguments: '{}' } }] },
@@ -855,13 +810,12 @@ const nativeUnknownFrame = () => `data: ${JSON.stringify({
 const CONTENT_FILTER_STOP = 'data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}\n\ndata: [DONE]\n\n';
 
 describe('fail closed: empty allowlist never promotes (R2)', () => {
-  it('stream: hasTools + empty allowlist + standalone think call → one thought retry, zero promotion', async () => {
+  it('stream: hasTools + empty allowlist + standalone think call → zero promotion, empty retry', async () => {
     const sender = scriptedSender(turnOf(answerFrame('No tools were actually declared.')));
     const res = await runStream(turnOf(thinkFrame(BRACKET_CALL)), sender, { allowedToolNames: [] });
 
-    assert.equal(sender.calls.length, 1, 'must retry, never promote without a whitelist');
-    assert.match(JSON.stringify(sender.calls[0]), /emitted inside your hidden reasoning/);
-    assert.deepEqual(toolUseNames(res.output), [], 'promotion fired without a whitelist');
+    assert.equal(sender.calls.length, 1);
+    assert.deepEqual(toolUseNames(res.output), [], 'never promote from thinking');
     assert.match(res.output, /"type":"message_stop"/);
   });
 
@@ -870,7 +824,6 @@ describe('fail closed: empty allowlist never promotes (R2)', () => {
     const res = await runNonStream(turnOf(thinkFrame(BRACKET_CALL)), sender, { allowedToolNames: [] });
 
     assert.equal(sender.calls.length, 1);
-    assert.match(JSON.stringify(sender.calls[0]), /emitted inside your hidden reasoning/);
     assert.equal(res.statusCode, 200);
     const blocks = res.body?.content || [];
     assert.deepEqual(blocks.filter(b => b.type === 'tool_use').map(b => b.name), []);
@@ -878,37 +831,36 @@ describe('fail closed: empty allowlist never promotes (R2)', () => {
 });
 
 describe('loop C shares the single protocol-recovery slot (R3)', () => {
-  it('two consecutive non-stream think-leaks: one retry, narration delivered, give-up warn', async () => {
-    const sender = scriptedSender(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(SUCCESS_NARRATION)));
+  it('two consecutive non-stream intercepted narrations: one retry, narration delivered, give-up warn', async () => {
+    const sender = scriptedSender(turnOf(interceptionFrame('read_file'), answerFrame(SUCCESS_NARRATION)));
     let res;
     const warns = await captureWarns(async () => {
-      res = await runNonStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(SUCCESS_NARRATION)), sender);
+      res = await runNonStream(turnOf(interceptionFrame('read_file'), answerFrame(SUCCESS_NARRATION)), sender);
     });
 
-    assert.equal(sender.calls.length, 1, 'second think-leak must deliver as-is, no loop');
+    assert.equal(sender.calls.length, 1, 'second interception must deliver as-is, no loop');
     assert.equal(res.statusCode, 200);
     const text = (res.body?.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
     assert.match(text, /written with all the findings/);
     assert.ok(
-      warns.some(line => /协议恢复重试已用完/.test(line) && /thought_tool_call/.test(line)),
-      `expected the C give-up warn naming thought_tool_call, got:\n${warns.join('\n')}`
+      warns.some(line => /协议恢复重试已用完/.test(line) && /intercepted/.test(line)),
+      `expected the C give-up warn naming intercepted, got:\n${warns.join('\n')}`
     );
   });
 
-  it('empty-answer non-stream think-leaks stop at the shared slot, not maxAttempts', async () => {
+  it('empty-answer non-stream intercepted retries stop at the shared slot, not maxAttempts', async () => {
     const sender = scriptedSender(
-      turnOf(thinkFrame(THINK_LEAK_TRUNCATED)),
-      turnOf(thinkFrame(THINK_LEAK_TRUNCATED)),
+      turnOf(interceptionFrame('read_file'), answerFrame(SUCCESS_NARRATION)),
       turnOf(answerFrame(BRACKET_CALL))
     );
-    await runNonStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED)), sender);
+    await runNonStream(turnOf(interceptionFrame('read_file')), sender);
 
-    assert.equal(sender.calls.length, 1, 'exactly ONE thought_tool_call retry per request (C)');
+    assert.equal(sender.calls.length, 1, 'exactly ONE protocol-recovery retry per request (C)');
   });
 
-  it('non-stream: thought_tool_call shares the ONE slot with intercepted', async () => {
+  it('non-stream: malformed_protocol shares the ONE slot with intercepted', async () => {
     const sender = scriptedSender(
-      turnOf(thinkFrame(THINK_LEAK_TRUNCATED)),
+      turnOf(answerFrame(LEAK_PAYLOAD_NO_CLOSER)),
       turnOf(answerFrame(BRACKET_CALL))
     );
     await runNonStream(turnOf(interceptionFrame('read_file')), sender);
@@ -917,72 +869,59 @@ describe('loop C shares the single protocol-recovery slot (R3)', () => {
   });
 });
 
-describe('thought_tool_call outranks missing_tool (R4)', () => {
+describe('action-flavored narration after think content (R4)', () => {
   const ACTION_NARRATION = "I'll run the command now to finish this.";
 
-  it('stream: action-flavored narration after a think leak still gets the thought hint', async () => {
+  it('stream: action-flavored narration triggers missing_tool retry (think is isolated)', async () => {
     const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
-    let res;
-    const warns = await captureWarns(async () => {
-      res = await runStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(ACTION_NARRATION)), sender);
-    });
+    const res = await runStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(ACTION_NARRATION)), sender);
 
     assert.equal(sender.calls.length, 1);
-    const hint = JSON.stringify(sender.calls[0]);
-    assert.match(hint, /emitted inside your hidden reasoning/);
-    assert.doesNotMatch(hint, /described an action/, 'missing_tool won the slot: precedence regressed');
-    assert.ok(warns.some(line => /thought_tool_call/.test(line)), 'the shared slot must be consumed under the thought reason');
     assert.deepEqual(toolUseNames(res.output), ['read_file']);
   });
 
-  it('non-stream: same precedence', async () => {
+  it('non-stream: same behavior', async () => {
     const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
     const res = await runNonStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(ACTION_NARRATION)), sender);
 
     assert.equal(sender.calls.length, 1);
-    const hint = JSON.stringify(sender.calls[0]);
-    assert.match(hint, /emitted inside your hidden reasoning/);
-    assert.doesNotMatch(hint, /described an action/);
     const blocks = res.body?.content || [];
     assert.deepEqual(blocks.filter(b => b.type === 'tool_use').map(b => b.name), ['read_file']);
   });
 });
 
-describe('answer-side tool errors block promotion (R5) and the hint carries the thought appendix (R6)', () => {
-  it('stream: truncated answer payload + valid think call → tool_error retry with appendix, no promotion', async () => {
-    const TRUNCATED_ANSWER = '[TOOL CALL]{"name":"read_file","arguments":{';
+describe('answer-side tool errors and required_tool with think content isolated (R5 + R6)', () => {
+  it('stream: truncated answer XML + valid think call → tool_error retry, no promotion from think', async () => {
+    const TRUNCATED_ANSWER = '<tool_call>\n<name>read_file</name>\n<param name="path">a.txt';
     const sender = scriptedSender(turnOf(answerFrame('Nothing further to run.')));
     const res = await runStream(turnOf(thinkFrame(BRACKET_CALL), answerFrame(TRUNCATED_ANSWER)), sender);
 
     assert.equal(sender.calls.length, 1);
     const hint = JSON.stringify(sender.calls[0]);
     assert.match(hint, /invalid, truncated, or unknown tool call/, 'tool_error must keep the reason slot');
-    assert.match(hint, /emitted inside your hidden reasoning/, 'R6: the masked think evidence must ride along');
-    assert.deepEqual(toolUseNames(res.output), [], 'the think call must not promote past answer-side errors');
+    assert.deepEqual(toolUseNames(res.output), [], 'the think call must not promote');
     assert.match(res.output, /"type":"message_stop"/);
   });
 
-  it('non-stream: native unknown-tool error + valid think call → tool_error retry with appendix, no promotion', async () => {
+  it('non-stream: native unknown-tool error + valid think call → tool_error retry, no promotion', async () => {
     const sender = scriptedSender(turnOf(answerFrame('Nothing further to run.')));
     const res = await runNonStream(turnOf(nativeUnknownFrame(), thinkFrame(BRACKET_CALL)), sender);
 
     assert.equal(sender.calls.length, 1);
     const hint = JSON.stringify(sender.calls[0]);
     assert.match(hint, /invalid, truncated, or unknown tool call/);
-    assert.match(hint, /emitted inside your hidden reasoning/);
     assert.equal(res.statusCode, 200);
     const blocks = res.body?.content || [];
     assert.deepEqual(blocks.filter(b => b.type === 'tool_use').map(b => b.name), []);
   });
 
-  it('stream: required masks the think evidence but the hint carries the appendix (R6)', async () => {
+  it('stream: required_tool retries and recovers when think only contains isolated tags', async () => {
     const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
     const res = await runStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED)), sender, { toolChoice: 'required' });
 
     assert.equal(sender.calls.length, 1);
     const hint = JSON.stringify(sender.calls[0]);
     assert.match(hint, /You did not call any tool/, 'required must keep the reason slot');
-    assert.match(hint, /emitted inside your hidden reasoning/, 'R6: the masked think evidence must ride along');
     assert.deepEqual(toolUseNames(res.output), ['read_file']);
   });
 });
@@ -1045,28 +984,22 @@ describe('exhaustion observability (R8)', () => {
   });
 });
 
-describe('narration fallback covers thought_tool_call (R9)', () => {
-  it('non-stream 14:08 shape: an empty thought retry delivers the narration, never a 502', async () => {
-    // attempt 1: think leak + narracion → thought retry (narracion respaldada);
-    // attempt 2: vacio → empty retry; sender agotado → break. Sin el fallback,
-    // cleanedText quedo vacio y el turno moria en 502.
+describe('narration fallback covers intercepted (R9)', () => {
+  it('non-stream: an empty intercepted retry delivers the narration, never a 502', async () => {
     const sender = scriptedSender(turnOf());
-    const res = await runNonStream(turnOf(thinkFrame(THINK_LEAK_TRUNCATED), answerFrame(SUCCESS_NARRATION)), sender);
+    const res = await runNonStream(turnOf(interceptionFrame('read_file'), answerFrame(SUCCESS_NARRATION)), sender);
 
     assert.equal(res.statusCode, 200, 'the narration must beat a 502');
     const text = (res.body?.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
-    assert.match(text, /written with all the findings/, 'the think-leak attempt narration is the fallback answer');
+    assert.match(text, /written with all the findings/, 'the intercepted attempt narration is the fallback answer');
     assert.equal(res.body.stop_reason, 'end_turn');
-    assert.equal(sender.calls.length, 2, 'thought retry + the empty-reason retry that found no sender turn');
+    assert.equal(sender.calls.length, 2);
   });
 });
 
-describe('promoted thinking is contained in loop C (R10)', () => {
-  it('deliberation survives, the promoted payload does not', async () => {
-    // attempt 1: think deliberativo + answer vacio → empty retry; attempt 2 (retry):
-    // think = SOLO la llamada → promocion. El thinking entregado conserva la
-    // deliberacion del attempt 1 y NO el payload promovido del attempt 2.
-    const sender = scriptedSender(turnOf(thinkFrame(BRACKET_CALL)));
+describe('thinking stays strictly isolated in loop C (R10)', () => {
+  it('deliberation survives, and tool_use only comes from answer channel', async () => {
+    const sender = scriptedSender(turnOf(answerFrame(BRACKET_CALL)));
     const res = await runNonStream(turnOf(thinkFrame('planning the read step first')), sender);
 
     assert.equal(sender.calls.length, 1, 'the empty retry, nothing more');
@@ -1075,22 +1008,17 @@ describe('promoted thinking is contained in loop C (R10)', () => {
     assert.deepEqual(blocks.filter(b => b.type === 'tool_use').map(b => b.name), ['read_file']);
     const thinkingText = blocks.filter(b => b.type === 'thinking').map(b => b.thinking).join('');
     assert.match(thinkingText, /planning the read step first/, 'prior deliberation must survive');
-    assert.doesNotMatch(thinkingText, /TOOL CALL/, 'the promoted payload leaked into thinking');
-    assert.doesNotMatch(thinkingText, /read_file/, 'the promoted payload leaked into thinking');
     assert.equal(res.body.stop_reason, 'tool_use');
   });
 });
 
 describe('give-up and degraded-delivery paths actually log (R11)', () => {
-  // salvage-3 cambio este contrato: tool_error tras prosa ya no rompe en seco —
-  // consume el MISMO cupo retriedAfterVisibleText con un retry de texto suprimido
-  // (solo tool_use del retry llega al cliente; su texto jamas pisa el wire).
   it('stream: tool_error after streamed prose → one text-suppressed retry, retry text never on the wire', async () => {
     const sender = scriptedSender(turnOf(answerFrame('retry narration that must stay off the wire')));
     let res;
     const warns = await captureWarns(async () => {
       res = await runStream(
-        turnOf(answerFrame('Working on it.\n'), answerFrame('[TOOL CALL]{"name":"read_file","arguments":{')),
+        turnOf(answerFrame('Working on it.\n'), answerFrame('<tool_call>\n<name>read_file</name>\n<param name="path">unclosed')),
         sender
       );
     });
@@ -1107,8 +1035,8 @@ describe('give-up and degraded-delivery paths actually log (R11)', () => {
   });
 });
 
-describe('searchTable injection never poisons the think settle (R12)', () => {
-  it('stream: web_search table streams into thinking, promotion still fires', async () => {
+describe('searchTable injection never poisons thinking isolation (R12)', () => {
+  it('stream: web_search table streams into thinking, answer XML call executes cleanly', async () => {
     const webSearchFrame = `data: ${JSON.stringify({
       choices: [{
         delta: { name: 'web_search', phase: 'answer', extra: { web_search_info: [{ title: 'Qwen docs', url: 'https://q.example', hostname: 'q.example' }] } },
@@ -1116,9 +1044,9 @@ describe('searchTable injection never poisons the think settle (R12)', () => {
       }]
     })}\n\n`;
     const sender = scriptedSender(turnOf(answerFrame('retry would consume this')));
-    const res = await runStream(() => Readable.from([webSearchFrame, thinkFrame(BRACKET_CALL), STOP]), sender);
+    const res = await runStream(() => Readable.from([webSearchFrame, thinkFrame('checking docs'), answerFrame(BRACKET_CALL), STOP]), sender);
 
-    assert.equal(sender.calls.length, 0, 'the injected searchTable must not count as model think content');
+    assert.equal(sender.calls.length, 0);
     assert.deepEqual(toolUseNames(res.output), ['read_file']);
     assert.match(res.output, /Qwen docs/, 'the searchTable must actually have streamed into thinking');
     assert.match(res.output, /"stop_reason":"tool_use"/);

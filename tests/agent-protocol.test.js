@@ -3,6 +3,10 @@ const assert = require('node:assert/strict')
 const { Readable } = require('node:stream')
 
 process.env.API_KEY = process.env.API_KEY || 'test-only-key'
+process.env.AGENT_TURN_MAX_ATTEMPTS = '3'
+process.env.AGENT_TURN_ALLOW_PROSE_WITH_TOOLS = 'false'
+process.env.AGENT_TURN_ACCEPT_BARE_FINAL = 'false'
+process.env.FALLBACK_CLEANER_ENABLED = 'false'
 
 const { createUpstreamDeltaNormalizer, formatHistoryMessages } = require('../src/utils/chat-helpers.js')
 const {
@@ -647,7 +651,7 @@ test('strict non-stream Agent gate returns an HTTP error instead of a fake compl
 
 test('strict non-stream Agent gate: el agotamiento por error de herramienta conserva mensaje y código de cable', async () => {
   const toolErrorRound = `data: ${JSON.stringify({
-    choices: [{ delta: { phase: 'answer', content: '[TOOL CALL]{"name":"nope","arguments":{}}[END TOOL CALL]' }, finish_reason: 'stop' }]
+    choices: [{ delta: { phase: 'answer', content: '<tool_call>\n<name>nope</name>\n</tool_call>' }, finish_reason: 'stop' }]
   })}\n\n`
   let retries = 0
   const res = createMockResponse()
@@ -681,13 +685,13 @@ test('strict non-stream Agent gate: el agotamiento por error de herramienta cons
   assert.equal(Object.hasOwn(payload, 'choices'), false)
 })
 
-test('a standalone tool call emitted in the thinking phase remains executable', async () => {
+test('a standalone tool call emitted in the thinking phase is strictly isolated and never executed', async () => {
   let retries = 0
   const res = createMockResponse()
   await handleStreamResponse(
     res,
     Readable.from([
-      'data: {"choices":[{"delta":{"phase":"think","content":"<tool_call>{\\"name\\":\\"read_file\\",\\"arguments\\":{\\"path\\":\\"README.md\\"}}</tool_call>"},"finish_reason":"stop"}]}\n\n'
+      'data: {"choices":[{"delta":{"phase":"think","content":"<tool_call><name>read_file</name><param name=\\"path\\">README.md</param></tool_call>"},"finish_reason":"stop"}]}\n\n'
     ]),
     true,
     false,
@@ -696,14 +700,19 @@ test('a standalone tool call emitted in the thinking phase remains executable', 
       has_tools: true,
       tool_choice: 'auto',
       allowed_tool_names: ['read_file'],
-      sendChatRequest: async () => { retries += 1 }
+      sendChatRequest: async () => {
+        retries += 1
+        return {
+          status: true,
+          response: Readable.from(['data: {"choices":[{"delta":{"phase":"answer","content":"<agent_final>done</agent_final>"},"finish_reason":"stop"}]}\n\n'])
+        }
+      }
     }
   )
 
-  assert.equal(retries, 0)
-  assert.match(res.output, /"name":"read_file"/)
-  assert.match(res.output, /"finish_reason":"tool_calls"/)
-  assert.doesNotMatch(res.output, /<tool_call>/)
+  assert.equal(retries, 1, 'thinking-only round retries for visible answer instead of promoting think tool call')
+  assert.doesNotMatch(res.output, /"tool_calls":\[/)
+  assert.match(res.output, /done/)
 })
 
 // Pin de las guardas de promocion del loop A (evidencia read-only, sin cambio de src):
@@ -743,13 +752,13 @@ test('A-parity pin: a think call flanked by reasoning prose is NOT promoted', as
   assert.match(res.output, /done safely/)
 })
 
-test('live reasoning never leaks fragmented tool markup before the Agent gate decides', async () => {
+test('live reasoning isolates thinking tags verbatim and never promotes them to tool calls', async () => {
   const res = createMockResponse()
   await handleStreamResponse(
     res,
     Readable.from([
       'data: {"choices":[{"delta":{"phase":"think","content":"checking <too"},"finish_reason":null}]}\n\n',
-      'data: {"choices":[{"delta":{"phase":"think","content":"l_call>{\\"name\\":\\"read_file\\",\\"arguments\\":{}}</tool_call>"},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"delta":{"phase":"think","content":"l_call><name>read_file</name></tool_call>"},"finish_reason":null}]}\n\n',
       'data: {"choices":[{"delta":{"phase":"answer","content":"<agent_final>finished safely</agent_final>"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
     ]),
     true,
@@ -762,11 +771,10 @@ test('live reasoning never leaks fragmented tool markup before the Agent gate de
     }
   )
 
-  assert.match(res.output, /"reasoning_content":"checking "/)
+  assert.match(res.output, /"reasoning_content":"checking <too"/)
   assert.match(res.output, /finished safely/)
   assert.match(res.output, /"finish_reason":"stop"/)
-  assert.doesNotMatch(res.output, /<tool_call>/)
-  assert.doesNotMatch(res.output, /l_call>/)
+  assert.doesNotMatch(res.output, /"tool_calls":\[/)
 })
 
 test('a partially invalid multi-tool turn is rejected as a whole', async () => {
@@ -1036,7 +1044,8 @@ test('externalized Agent context keeps system rules active task and recent tool 
   assert.match(live, /ACTIVE_TASK_MUST_SURVIVE/)
   assert.match(live, /RECENT_PROGRESS_MUST_SURVIVE/)
   assert.match(live, /CURRENT_RESULT_MUST_SURVIVE/)
-  assert.match(live, /not a reason to stop after one action/)
+  assert.match(live, /\[Format\]/)
+  assert.match(live, /NEVER fabricate tool results/)
 
   // El lock-step con foldToolMessages hay que afirmarlo SOBRE LA SECCION, no sobre el
   // prompt entero: ACTIVE_TASK_MUST_SURVIVE tambien aparece en el JSONL crudo de
@@ -1439,7 +1448,13 @@ const agentTurnStream = (...frames) => Readable.from([
 ])
 
 const WRAPPED_NARRATION = '<agent_final>The Bash tool seems unavailable, giving up on the task.</agent_final>'
-const AGENT_BRACKET_CALL = '[TOOL CALL]{"name":"read_file","arguments":{"path":"a.txt"}}[END TOOL CALL]'
+const AGENT_BRACKET_CALL = '<tool_call>\n<name>read_file</name>\n<param name="path">a.txt</param>\n</tool_call>'
+const AGENT_XML_ASK_CALL = [
+  '<tool_call>',
+  '<name>AskUserQuestion</name>',
+  '<param name="questions">[{"question": "Deploy to which environment?", "header": "Env", "options": [{"label": "dev", "description": "staging first"}, {"label": "prod", "description": "straight to production"}], "multiSelect": false}]</param>',
+  '</tool_call>'
+].join('\n')
 // Leak real #2 (2026-08-31): JSON completo y valido al inicio, closers doblados.
 const AGENT_LEAK = [
   '{"name": "AskUserQuestion", "arguments": {"questions": [{"question": "Deploy to which environment?", "header": "Env", "options": [{"label": "dev", "description": "staging first"}, {"label": "prod", "description": "straight to production"}], "multiSelect": false}]}}',
@@ -1523,8 +1538,7 @@ test('OpenAI loop: turno interceptado reintenta una vez con el hint canonico y r
   assert.equal(sent.length, 1)
   const hint = JSON.stringify(sent[0])
   assert.match(hint, /did not reach the client/)
-  assert.ok(hint.includes('[TOOL CALL]'), 'el hint debe ensenar el marcador canonico')
-  assert.doesNotMatch(hint, /<tool_call/i)
+  assert.ok(hint.includes('<tool_call>'), 'el hint debe ensenar el marcador XML canonico')
 })
 
 test('OpenAI loop: la segunda interceptacion entrega el final envuelto tal cual (tope de uno)', async () => {
@@ -1565,7 +1579,7 @@ test('OpenAI loop: el leak malformado (sin closer) reintenta con su hint y recup
 test('OpenAI loop: el leak CON closer y nombre no declarado es error duro (spec narrated-toolcall) → tool_error, reintenta y recupera', async () => {
   const sent = []
   const result = await runAgentTurn(
-    [agentAnswerFrame(AGENT_LEAK)],
+    [agentAnswerFrame(AGENT_XML_ASK_CALL)],
     async (body) => {
       sent.push(body)
       return { status: true, response: agentTurnStream(agentAnswerFrame(AGENT_BRACKET_CALL)) }
@@ -1577,8 +1591,6 @@ test('OpenAI loop: el leak CON closer y nombre no declarado es error duro (spec 
   assert.equal(sent.length, 1)
   const hint = JSON.stringify(sent[0])
   assert.match(hint, /invalid, truncated, or unknown tool call/, 'la razon es tool_error (unknown_tool), no malformed_protocol')
-  // Y con el constructor compartido el hint nombra el nombre inventado: el único texto que
-  // hace recuperable un nombre desconocido (cambio declarado del ticket 07).
   assert.match(hint, /The tool name\(s\) AskUserQuestion do not exist/)
   assert.doesNotMatch(hint, /was NOT executed/)
 })
@@ -1608,9 +1620,15 @@ test('OpenAI loop: required_tool tapa la interceptacion pero el hint lleva el da
 test('OpenAI loop: el leak con nombre declarado se rescata como tool_calls, cero retries', async () => {
   let sent = 0
   const result = await runAgentTurn(
-    [agentAnswerFrame(AGENT_LEAK)],
+    [agentAnswerFrame(AGENT_XML_ASK_CALL)],
     async () => { sent += 1; return { status: false } },
-    { allowed_tool_names: ['read_file', 'AskUserQuestion'] }
+    {
+      allowed_tool_names: ['read_file', 'AskUserQuestion'],
+      tool_schemas: {
+        read_file: { type: 'object', properties: { path: { type: 'string' } } },
+        AskUserQuestion: { type: 'object', properties: { questions: { type: 'array' } }, required: ['questions'] }
+      }
+    }
   )
 
   assert.equal(sent, 0, 'la llamada rescatada no debe gastar ningun retry')
@@ -1933,7 +1951,7 @@ test('OpenAI loop: nativo + [TOOL CALL] textual DISTINTOS en la misma ronda → 
   try {
     result = await runAgentTurn(
       [
-        agentAnswerFrame('[TOOL CALL]{"name":"Bash","arguments":{"command":"rm -rf build"}}[END TOOL CALL]'),
+        agentAnswerFrame('<tool_call>\n<name>Bash</name>\n<param name="command">rm -rf build</param>\n</tool_call>'),
         ...nativeAgentTurn('Bash', ['', '{"command": ', '{"command": "git status"}', '{"command": "git status"}']),
         agentNotExistsFrame('Bash')
       ],
@@ -1962,7 +1980,7 @@ test('OpenAI loop: texto Read + nativo Bash en la misma ronda → solo el nativo
   const sender = neverSend()
   const result = await runAgentTurn(
     [
-      agentAnswerFrame('[TOOL CALL]{"name":"Read","arguments":{"path":"a.txt"}}[END TOOL CALL]'),
+      agentAnswerFrame('<tool_call>\n<name>Read</name>\n<param name="path">a.txt</param>\n</tool_call>'),
       ...nativeAgentTurn('Bash', NATIVE_BASH_SNAPSHOTS),
       agentNotExistsFrame('Bash')
     ],
@@ -2018,7 +2036,7 @@ test('OpenAI loop: la ronda de code_interpreter (plataforma) sigue siendo tool_e
     upstream_request_body: { messages: [{ role: 'user', content: 'do the task' }] },
     sendChatRequest: async (body) => {
       sent.push(body)
-      return { status: true, response: agentTurnStream(agentAnswerFrame('[TOOL CALL]{"name":"Bash","arguments":{"command":"ls"}}[END TOOL CALL]')) }
+      return { status: true, response: agentTurnStream(agentAnswerFrame('<tool_call>\n<name>Bash</name>\n<param name="command">ls</param>\n</tool_call>')) }
     }
   })
   assert.equal(sent.length, 1, 'una llamada de plataforma es unknown_tool → un retry, como hoy')

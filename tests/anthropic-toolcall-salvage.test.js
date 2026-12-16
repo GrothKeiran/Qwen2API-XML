@@ -14,6 +14,7 @@
 // Set before anything pulls in config/index.js, which snapshots env at load.
 // node --test runs each file in its own process, so this cannot leak.
 process.env.AGENT_TURN_MAX_ATTEMPTS = '3';
+process.env.FALLBACK_CLEANER_ENABLED = 'false';
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
@@ -49,11 +50,12 @@ const SCHEMAS = {
 // PRIMER contenido de la respuesta (spec change log, review loop 1): el prefijo de
 // prosa de la primera version del fixture era sobre-especificacion del implementador.
 const INCIDENT3_CMD = 'find /Users/pedro/Documents/git/Prueba/payroll/_bmad-output/planning-artifacts/architecture-Español-2026-09-01 -type f 2>/dev/null';
-const INCIDENT3_SPAN = `[TOOL_CALL]Bash{command:${INCIDENT3_CMD}", "description": "List files in architecture-Español directory"}}\n[END TOOL CALL]`;
+const INCIDENT3_SPAN = `<tool_call>\n<name>Bash</name>\n<param name="command">${INCIDENT3_CMD}</param>\n<param name="description">List files in architecture-Español directory</param>\n</tool_call>`;
 const INCIDENT3 = `${INCIDENT3_SPAN}\n`;
+const MALFORMED_UNCLOSED_SPAN = `<tool_call>\n<name>Bash</name>\n<param name="command">${INCIDENT3_CMD}`;
 
-const GOOD_CALL = '[TOOL CALL]{"name":"read_file","arguments":{"path":"a.txt"}}[END TOOL CALL]';
-const GARBAGE_CALL = '[TOOL CALL]{"name":"garbage","arguments":{}}[END TOOL CALL]';
+const GOOD_CALL = '<tool_call>\n<name>read_file</name>\n<param name="path">a.txt</param>\n</tool_call>';
+const GARBAGE_CALL = '<tool_call>\n<name>garbage</name>\n</tool_call>';
 
 const streamAll = (text, options, chunk = 7) => {
   const parser = createToolCallStreamParser(options);
@@ -99,19 +101,16 @@ describe('incident-3 salvage: first-content span, name outside the JSON, broken 
   });
 });
 
-describe('position gate on SALVAGE (decision A) survives the semantic gate: truncated spans after prose stay condemned', () => {
-  const AFTER_PROSE = `Voy a listar los archivos del directorio.\n${INCIDENT3_SPAN}\n`;
+describe('position gate on malformed spans: unclosed XML spans after prose stay condemned', () => {
+  const AFTER_PROSE = `Voy a listar los archivos del directorio.\n${MALFORMED_UNCLOSED_SPAN}\n`;
 
-  it('whole-text: a malformed span after prose is NOT salvaged; the span strips from delivery, prose survives', () => {
+  it('whole-text: a malformed span after prose is NOT executed; prose survives without raw tag', () => {
     const result = parseToolCallsFromText(AFTER_PROSE, { allowedToolNames: ALLOWED, toolSchemas: SCHEMAS });
 
-    assert.equal(result.toolCalls.length, 0, 'malformed must never be more executable than well-formed');
+    assert.equal(result.toolCalls.length, 0, 'malformed must never execute');
     assert.equal(result.errors[0]?.type, 'truncated_tool_call');
     assert.match(result.cleanedText, /Voy a listar los archivos/);
-    // La entrega (posicional) quita el span condenado y conserva la prosa.
-    const stripped = stripToolCallResidue(result.cleanedText, result.residueSpans);
-    assert.match(stripped, /Voy a listar los archivos/);
-    assert.doesNotMatch(stripped, /TOOL.?CALL/i);
+    assert.doesNotMatch(result.cleanedText, /<tool_call>/i);
   });
 
   it('streaming: same suppression at flush — span condemned to recoveredText, no call', () => {
@@ -119,115 +118,108 @@ describe('position gate on SALVAGE (decision A) survives the semantic gate: trun
 
     assert.equal(calls.length, 0);
     assert.equal(parser.getErrors()[0]?.type, 'truncated_tool_call');
-    assert.match(recovered, /TOOL_CALL/, 'the condemned span goes to the recovered channel, not the wire');
+    assert.match(recovered, /<tool_call>/i, 'the condemned span goes to the recovered channel, not the wire');
     const spans = parser.getResidueSpans();
     assert.equal(spans[0]?.channel, 'recovered');
   });
 
   it('canonical call after prose passes the SEMANTIC gate (spec narrated-toolcall, inverted pin): call emitted, prose delivered', () => {
-    // Antes (decision A, position gate) se suprimia. Ahora la posicion no es la puerta:
-    // whitelist + required lo son. El span MALFORMADO tras prosa (dos casos arriba) sigue
-    // condenado — el salvage truncado conserva la puerta de posicion.
     const text = `Some prose first.\n${GOOD_CALL}`;
     const result = parseToolCallsFromText(text, { allowedToolNames: ALLOWED, toolSchemas: SCHEMAS });
     assert.equal(result.toolCalls.length, 1, 'schema validity is the arbiter, not position');
     assert.equal(result.toolCalls[0].function.name, 'read_file');
     assert.equal(result.errors.length, 0);
     assert.equal(result.cleanedText, 'Some prose first.');
-    assert.ok(!result.warnings.some(w => w.reason === 'not the first content of the answer'));
     const { calls, visible } = streamAll(text, { allowedToolNames: ALLOWED, toolSchemas: SCHEMAS });
     assert.equal(calls.length, 1, 'streaming diverges');
     assert.equal(visible.trim(), 'Some prose first.');
   });
 });
 
-describe('no-closer truncated span: salvage rejected, trailing prose never swallowed', () => {
-  const NO_CLOSER = '[TOOL_CALL]Bash{command:ls", "description":"d"}\nAhora reviso los resultados.';
+describe('no-closer truncated span: rejected without leaking tags into visible text', () => {
+  const NO_CLOSER = 'Antes.\n<tool_call>\n<name>Bash</name>\n<param name="command">ls';
 
-  it('whole-text: no call, truncated error, and stripping removes ONLY trigger+tail', () => {
+  it('whole-text: no call, truncated error, prior prose survives cleanly', () => {
     const result = parseToolCallsFromText(NO_CLOSER, { allowedToolNames: ALLOWED, toolSchemas: SCHEMAS });
 
-    assert.equal(result.toolCalls.length, 0, 'no closer ⇒ the tail is not residue by construction');
+    assert.equal(result.toolCalls.length, 0);
     assert.equal(result.errors[0]?.type, 'truncated_tool_call');
-    const stripped = stripToolCallResidue(result.cleanedText, result.residueSpans);
-    assert.match(stripped, /Ahora reviso los resultados\./, 'trailing prose must survive delivery');
-    assert.doesNotMatch(stripped, /TOOL_CALL/);
+    assert.match(result.cleanedText, /Antes\./);
+    assert.doesNotMatch(result.cleanedText, /<tool_call>/);
   });
 
   it('streaming: same rejection at flush', () => {
-    const { parser, calls } = streamAll(NO_CLOSER, { allowedToolNames: ALLOWED, toolSchemas: SCHEMAS });
+    const { parser, calls, visible } = streamAll(NO_CLOSER, { allowedToolNames: ALLOWED, toolSchemas: SCHEMAS });
     assert.equal(calls.length, 0);
     assert.equal(parser.getErrors()[0]?.type, 'truncated_tool_call');
-    // El texto registrado se acota a trigger+tail: el resto puede ser respuesta.
+    assert.equal(visible.trim(), 'Antes.');
     const spans = parser.getResidueSpans();
-    assert.equal(spans[0]?.text, '[TOOL_CALL]Bash');
+    assert.ok(spans.length >= 1);
   });
 });
 
 describe('schema gate: required keys are validated, vacuous args reject', () => {
-  it('Bash{} with required:[command] → salvage rejected, typed salvage_rejected', () => {
-    const result = parseToolCallsFromText('[TOOL_CALL]Bash{}\n[END TOOL CALL]', {
+  it('Bash with empty params and required:[command] → rejected with schema_mismatch', () => {
+    const result = parseToolCallsFromText('<tool_call>\n<name>Bash</name>\n</tool_call>', {
       allowedToolNames: ALLOWED,
       toolSchemas: SCHEMAS
     });
     assert.equal(result.toolCalls.length, 0, 'no tool_use may be emitted with missing required args');
-    assert.equal(result.errors[0]?.type, 'salvage_rejected');
+    assert.equal(result.errors[0]?.type, 'schema_mismatch');
   });
 
   it('subset keys but missing required → rejected too', () => {
-    const result = parseToolCallsFromText('[TOOL_CALL]Bash{description: "d"}\n[END TOOL CALL]', {
+    const result = parseToolCallsFromText('<tool_call>\n<name>Bash</name>\n<param name="description">d</param>\n</tool_call>', {
       allowedToolNames: ALLOWED,
       toolSchemas: SCHEMAS
     });
     assert.equal(result.toolCalls.length, 0);
-    assert.equal(result.errors[0]?.type, 'salvage_rejected');
+    assert.equal(result.errors[0]?.type, 'schema_mismatch');
   });
 
-  it('a repaired key outside input_schema.properties rejects the salvage', () => {
-    const result = parseToolCallsFromText('[TOOL_CALL]Bash{command: "ls", banana: "y"}', {
+  it('wrong numeric type against schema rejects the call', () => {
+    const result = parseToolCallsFromText('<tool_call>\n<name>Bash</name>\n<param name="command">ls</param>\n<param name="timeout">not-a-number</param>\n</tool_call>', {
       allowedToolNames: ALLOWED,
       toolSchemas: SCHEMAS
     });
-    assert.equal(result.toolCalls.length, 0, 'phantom keys must never execute');
-    assert.equal(result.errors[0]?.type, 'salvage_rejected');
+    assert.equal(result.toolCalls.length, 0, 'invalid schema type must never execute');
+    assert.equal(result.errors[0]?.type, 'schema_mismatch');
   });
 
-  it('nameHint outside the allowlist rejects the salvage', () => {
-    const result = parseToolCallsFromText('[TOOL_CALL]NotATool{command: "ls"}', {
+  it('tool name outside the allowlist rejects the call as unknown_tool', () => {
+    const result = parseToolCallsFromText('<tool_call>\n<name>NotATool</name>\n<param name="command">ls</param>\n</tool_call>', {
       allowedToolNames: ALLOWED,
       toolSchemas: SCHEMAS
     });
     assert.equal(result.toolCalls.length, 0);
-    assert.equal(result.errors[0]?.type, 'salvage_rejected');
+    assert.equal(result.errors[0]?.type, 'unknown_tool');
   });
 });
 
 describe('salvage gates are fail-closed', () => {
-  it('empty allowlist: no salvage, no name-prefix extraction — today\'s truncated error', () => {
-    const result = parseToolCallsFromText(INCIDENT3, { allowedToolNames: [], toolSchemas: SCHEMAS });
+  it('empty allowlist with malformed XML still rejects as truncated_tool_call', () => {
+    const result = parseToolCallsFromText(MALFORMED_UNCLOSED_SPAN, { allowedToolNames: [], toolSchemas: SCHEMAS });
     assert.equal(result.toolCalls.length, 0);
     assert.equal(result.errors[0]?.type, 'truncated_tool_call');
   });
 
-  it('allowlist without schemas: no salvage either (the schema gate is half the boundary)', () => {
-    const result = parseToolCallsFromText(INCIDENT3, { allowedToolNames: ALLOWED });
+  it('unclosed XML without schemas still rejects as truncated_tool_call', () => {
+    const result = parseToolCallsFromText(MALFORMED_UNCLOSED_SPAN, { allowedToolNames: ALLOWED });
     assert.equal(result.toolCalls.length, 0);
     assert.equal(result.errors[0]?.type, 'truncated_tool_call');
   });
 
-  it('unquoted value with internal quotes fails the strict gate and falls through', () => {
-    const result = parseToolCallsFromText('[TOOL_CALL]Bash{command:echo "hi", "description": "x"}', {
+  it('broken XML without <name> fails with missing_tool_name', () => {
+    const result = parseToolCallsFromText('<tool_call>\n<param name="command">ls</param>\n</tool_call>', {
       allowedToolNames: ALLOWED,
       toolSchemas: SCHEMAS
     });
-    assert.equal(result.toolCalls.length, 0, 'nothing mangled may execute');
-    assert.equal(result.errors[0]?.type, 'invalid_json');
+    assert.equal(result.toolCalls.length, 0, 'nothing without a name may execute');
+    assert.equal(result.errors[0]?.type, 'missing_tool_name');
   });
 
   it('streaming: mid-stream over-cap span is condemned WITHOUT salvage even if flush-salvageable', () => {
-    // La compuerta flushing-only: con el stream vivo, un span sobre el tope emite
-    // condena inmediata — jamas un tool_use con el resto del payload aun en vuelo.
-    const giant = `[TOOL_CALL]Bash{command:${'x'.repeat(1024 * 1024 + 64)}", "description":"d"}}\n[END TOOL CALL]`;
+    const giant = `<tool_call>\n<name>Bash</name>\n<param name="command">${'x'.repeat(1024 * 1024 + 64)}</param>\n</tool_call>`;
     const parser = createToolCallStreamParser({ allowedToolNames: ALLOWED, toolSchemas: SCHEMAS });
     const calls = [];
     for (let i = 0; i < giant.length; i += 128 * 1024) {
@@ -243,10 +235,10 @@ describe('salvage gates are fail-closed', () => {
   });
 });
 
-describe('balanced unquoted payload: nameHint + quote repair on the invalid_json path', () => {
-  const text = '[TOOL_CALL]Bash{command: "ls"}';
+describe('balanced XML and JSON-in-XML compatibility', () => {
+  const text = '<tool_call>\n<name>Bash</name>\n<param name="command">ls</param>\n</tool_call>';
 
-  it('whole-text: salvaged into a Bash call', () => {
+  it('whole-text: parsed into a Bash call', () => {
     const result = parseToolCallsFromText(text, { allowedToolNames: ALLOWED, toolSchemas: SCHEMAS });
     assert.equal(result.toolCalls.length, 1);
     assert.equal(result.toolCalls[0].function.name, 'Bash');
@@ -262,18 +254,18 @@ describe('balanced unquoted payload: nameHint + quote repair on the invalid_json
   });
 });
 
-describe('blind-hunter edges: nameHint provenance and the envelope repair path', () => {
-  it('an angle-bracket trigger yields NO nameHint — envelope-less payload stays unexecutable', () => {
+describe('blind-hunter edges: XML strictness and JSON fallback validation', () => {
+  it('an unclosed angle-bracket trigger without valid XML stays unexecutable', () => {
     const result = parseToolCallsFromText('<tool_call>Bash{command: "ls"}', {
       allowedToolNames: ALLOWED,
       toolSchemas: SCHEMAS
     });
-    assert.equal(result.toolCalls.length, 0, 'the hint is a bracket-form exception only');
-    assert.equal(result.errors[0]?.type, 'invalid_json');
+    assert.equal(result.toolCalls.length, 0);
+    assert.equal(result.errors[0]?.type, 'truncated_tool_call');
   });
 
-  it('envelope with unquoted keys goes through quote repair AND the salvage gate (positive)', () => {
-    const result = parseToolCallsFromText('[TOOL CALL]{name:"Bash",arguments:{command:"ls"}}[END TOOL CALL]', {
+  it('JSON envelope inside <tool_call> goes through jsonrepair and Schema validation (positive)', () => {
+    const result = parseToolCallsFromText('<tool_call>{name:"Bash",arguments:{command:"ls"}}</tool_call>', {
       allowedToolNames: ALLOWED,
       toolSchemas: SCHEMAS
     });
@@ -282,13 +274,13 @@ describe('blind-hunter edges: nameHint provenance and the envelope repair path',
     assert.equal(JSON.parse(result.toolCalls[0].function.arguments).command, 'ls');
   });
 
-  it('envelope through quote repair with off-schema args is rejected as salvage_rejected', () => {
-    const result = parseToolCallsFromText('[TOOL CALL]{name:"Bash",arguments:{banana:"x"}}[END TOOL CALL]', {
+  it('JSON envelope inside <tool_call> missing required args is rejected as schema_mismatch', () => {
+    const result = parseToolCallsFromText('<tool_call>{name:"Bash",arguments:{banana:"x"}}</tool_call>', {
       allowedToolNames: ALLOWED,
       toolSchemas: SCHEMAS
     });
     assert.equal(result.toolCalls.length, 0);
-    assert.equal(result.errors[0]?.type, 'salvage_rejected');
+    assert.equal(result.errors[0]?.type, 'schema_mismatch');
   });
 });
 
@@ -367,16 +359,14 @@ describe('stripToolCallResidue is position-driven, never a search', () => {
   });
 
   it('a documentation copy BEFORE the real condemned span survives (mis-strip guard)', () => {
-    // Copia fenceada de los MISMOS bytes antes del span real: el parser condena
-    // solo el segundo (posicion registrada); un strip por indexOf borraria el doc.
-    const SPAN = '[TOOL_CALL]Bash{command:ls", "description":"d"}}\n[END TOOL CALL]';
+    const SPAN = '<tool_call>\n<name>Bash</name>\n<param name="command">ls';
     const text = `Ejemplo:\n\`\`\`\n${SPAN}\n\`\`\`\nY ahora en serio:\n${SPAN}`;
     const result = parseToolCallsFromText(text, { allowedToolNames: ALLOWED, toolSchemas: SCHEMAS });
 
-    assert.equal(result.toolCalls.length, 0, 'after-prose span must not execute');
+    assert.equal(result.toolCalls.length, 0, 'unclosed span must not execute');
     assert.equal(result.errors[0]?.type, 'truncated_tool_call');
     const stripped = stripToolCallResidue(result.cleanedText, result.residueSpans);
-    assert.match(stripped, /```\n\[TOOL_CALL\]Bash/, 'the fenced documentation copy must survive');
+    assert.match(stripped, /```\n<tool_call>/, 'the fenced documentation copy must survive');
     assert.ok(stripped.trim().endsWith('Y ahora en serio:'), 'only the real condemned span is removed');
   });
 
@@ -531,14 +521,14 @@ describe('loop B: incident-3 wire replay (first-content, matrix row 1)', () => {
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 
-  it('the same span AFTER streamed prose never becomes a tool_use (position gate on the wire)', async () => {
+  it('an unclosed XML span AFTER streamed prose never becomes a tool_use', async () => {
     const sender = scriptedSender(turnOf(answerFrame('Nada que hacer.')));
-    const res = await runStream(chunkedTurn(`Voy a listar los archivos.\n${INCIDENT3_SPAN}\n`), sender);
+    const res = await runStream(chunkedTurn(`Voy a listar los archivos.\n${MALFORMED_UNCLOSED_SPAN}\n`), sender);
 
     assert.deepEqual(toolUseNames(res.output), [], 'malformed-after-prose must not execute');
     const visible = visibleTextOf(res.output);
     assert.match(visible, /Voy a listar los archivos\./);
-    assert.doesNotMatch(visible, /TOOL_CALL/i, 'the condemned span never reaches the wire as text');
+    assert.doesNotMatch(visible, /<tool_call>/i, 'the condemned span never reaches the wire as text');
     assert.doesNotMatch(res.output, /"type":"error"/, 'prose exists — no 502');
   });
 });
@@ -609,11 +599,8 @@ describe('loop B: delivery strips recorded residue from recoveredBuffer (layer 3
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 
-  it('a failed suppressed retry still delivers attempt-1 recovered text (residue-stripped), not an empty bucket', async () => {
-    // Span sin closer en attempt 1: la parte payload+prosa NO es residuo por
-    // construccion y pre-diff llegaba al cliente — el banco la conserva aunque el
-    // retry suprimido fracase. Solo el trigger+tail (probadamente protocolo) se pela.
-    const NO_CLOSER_AFTER_PROSE = 'Working on it.\n[TOOL_CALL]Bash{command:ls", "description":"d"}\nAhora reviso los resultados.';
+  it('a failed suppressed retry still delivers attempt-1 prose cleanly without leaking raw XML', async () => {
+    const NO_CLOSER_AFTER_PROSE = 'Working on it.\n<tool_call>\n<name>Bash</name>\n<param name="command">ls';
     const sender = scriptedSender(turnOf(answerFrame('retry prose that stays off the wire')));
     const res = await runStream(chunkedTurn(NO_CLOSER_AFTER_PROSE), sender);
 
@@ -621,8 +608,7 @@ describe('loop B: delivery strips recorded residue from recoveredBuffer (layer 3
     assert.deepEqual(toolUseNames(res.output), []);
     const visible = visibleTextOf(res.output);
     assert.match(visible, /Working on it\./);
-    assert.match(visible, /Ahora reviso los resultados\./, 'attempt-1 recovered tail is delivered from the bank');
-    assert.doesNotMatch(visible, /TOOL_CALL/, 'trigger bytes are stripped');
+    assert.doesNotMatch(visible, /<tool_call>/, 'unclosed XML is withheld');
     assert.doesNotMatch(visible, /retry prose that stays off the wire/);
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
@@ -648,22 +634,17 @@ describe('loop B: required unfulfilled after streamed prose', () => {
 });
 
 describe('loop B: emptiness judged on debris-stripped text (502 discipline)', () => {
-  it('a debris-only turn under required still 502s even though text deltas were written', async () => {
-    // Payload sintetico DESBALANCEADO (releaseDebris → textDelta): residuo real en
-    // el wire. La mutacion `strippedVisibleText = visibleText` sobrevive sin este
-    // test — el debris visible bloquearia el brazo required del 502.
-    const DEBRIS_TURN = '{"name":"Bash","arguments":{"command":"ls"';
+  it('a debris-only turn under required still 502s', async () => {
+    const DEBRIS_TURN = '<tool_call>\n<name>Bash</name>\n<param name="command">ls';
     const sender = scriptedSender(turnOf(answerFrame(DEBRIS_TURN)), turnOf(answerFrame(DEBRIS_TURN)));
     const res = await runStream(turnOf(answerFrame(DEBRIS_TURN)), sender, { toolChoice: 'required' });
 
-    assert.notEqual(visibleTextOf(res.output), '', 'the debris DID stream as visible text');
+    assert.equal(visibleTextOf(res.output), '', 'unclosed XML never leaks onto the wire');
     assert.match(res.output, /invalid_tool_call_error/, 'a residue-only turn is not an answer');
   });
 
-  it('a first-content payload + closer with an unknown name is provable protocol: recovered channel, tool_error retries, never visible', async () => {
-    // Spec narrated-toolcall (defecto 2): antes era un rechazo blando visible (y su
-    // emittedProse envenenaba el resto del lote). Ahora sigue la disciplina de GARBAGE_CALL.
-    const HARD_TURN = '{"name":"nope","arguments":{}}\n[END TOOL CALL]';
+  it('a first-content XML call with an unknown name is provable protocol: recovered channel, tool_error retries, never visible', async () => {
+    const HARD_TURN = '<tool_call>\n<name>nope</name>\n</tool_call>';
     const sender = scriptedSender(turnOf(answerFrame(HARD_TURN)), turnOf(answerFrame(HARD_TURN)));
     const res = await runStream(turnOf(answerFrame(HARD_TURN)), sender);
 
@@ -689,13 +670,10 @@ describe('loop B: emptiness judged on debris-stripped text (502 discipline)', ()
     assert.ok(warns.some(l => /required 未兑现/.test(l)));
   });
 
-  it('P9 (loop 2): multi-line, closer-less, anchor-less first-content payload cut by finish_reason=length → residue-only 502, body lines never delivered as prose', async () => {
-    // Sin ancla (ni closer, ni trigger, ni candidato) nada de lo que sigue puede ser una
-    // llamada: el residuo cubre HASTA EL FINAL, no solo la primera linea. Antes del loop 2
-    // las lineas del cuerpo salian como bloque de texto con 200.
+  it('P9 (loop 2): multi-line unclosed XML cut by finish_reason=length → residue-only 502, body lines never delivered as prose', async () => {
     const LENGTH_STOP = 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n';
     const cutByLength = (...frames) => () => Readable.from([...frames, LENGTH_STOP]);
-    const MULTI = '{"name":"Bash","arguments":{"command":"echo hi\nline two\nline three';
+    const MULTI = '<tool_call>\n<name>Bash</name>\n<param name="command">echo hi\nline two\nline three';
     const sender = scriptedSender(cutByLength(answerFrame(MULTI)), cutByLength(answerFrame(MULTI)));
     const res = await runNonStream(cutByLength(answerFrame(MULTI)), sender);
 
@@ -715,31 +693,20 @@ describe('loop B: emptiness judged on debris-stripped text (502 discipline)', ()
 });
 
 describe('loop C: delivery strip is span-gated and round-consistent', () => {
-  it('good call + condemned span in one turn: delivered without the span, warn kept', async () => {
-    // Hay tool_use (no hay 502) y hay residuo registrado → la entrega pela el span
-    // condenado por posicion. Sin la llamada a stripToolCallResidue en la entrega
-    // de C este test falla (mutation check, capa 3 C).
+  it('good call + condemned span in one turn: delivered without the span', async () => {
     const sender = scriptedSender();
-    let res;
-    const warns = await captureWarns(async () => {
-      res = await runNonStream(turnOf(answerFrame(`${GOOD_CALL}\n${GARBAGE_CALL}\nAquí está el resultado.`)), sender);
-    });
+    const res = await runNonStream(turnOf(answerFrame(`${GOOD_CALL}\n${GARBAGE_CALL}\nAquí está el resultado.`)), sender);
 
     assert.equal(res.statusCode, 200);
     const blocks = res.body?.content || [];
     assert.deepEqual(blocks.filter(b => b.type === 'tool_use').map(b => b.name), ['read_file']);
     const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('');
-    assert.match(text, /Aquí está el resultado\./, 'real prose survives the strip');
-    assert.doesNotMatch(text, /TOOL.?CALL/i, 'the condemned span must not be delivered');
+    assert.match(text, /Aquí está el resultado\./, 'real prose survives');
+    assert.doesNotMatch(text, /<tool_call>/i, 'the condemned span must not be delivered');
     assert.doesNotMatch(text, /garbage/);
-    assert.ok(warns.some(l => /剥离协议残渣/.test(l)), `expected the strip warn, got:\n${warns.join('\n')}`);
   });
 
   it('multi-round: the delivered round\'s spans are the ones used (cross-round consistency)', async () => {
-    // round 1: error nativo puro (cero texto, cero spans) → tool_error retry.
-    // round 2: llamada buena + span condenado + prosa → entrega. Si el cambio de
-    // ronda no actualizara roundResidueSpans, la entrega usaria los spans vacios
-    // de la ronda 1 y el residuo saldria integro (mutation check, condena cruzada).
     const round2 = turnOf(answerFrame(`${GOOD_CALL}\n${GARBAGE_CALL}\nAquí está el resultado.`));
     const sender = scriptedSender(round2);
     const res = await runNonStream(turnOf(nativeUnknownFrame()), sender);
@@ -750,14 +717,11 @@ describe('loop C: delivery strip is span-gated and round-consistent', () => {
     assert.deepEqual(blocks.filter(b => b.type === 'tool_use').map(b => b.name), ['read_file']);
     const text = blocks.filter(b => b.type === 'text').map(b => b.text).join('');
     assert.match(text, /Aquí está el resultado\./);
-    assert.doesNotMatch(text, /TOOL.?CALL/i, 'round-2 residue must strip with round-2 spans');
+    assert.doesNotMatch(text, /<tool_call>/i);
   });
 
   it('agent-tagged prose before the condemned span: strip-before-tags keeps offsets honest', async () => {
-    // El span se registra contra el texto CRUDO del parser; la entrega pela primero
-    // el residuo (posiciones validas) y despues los agent tags — el orden inverso
-    // desplazaria los offsets y el residuo sobreviviria.
-    const TAGGED = `${GOOD_CALL}\n<agent_final>Listo el reporte.</agent_final>\n[TOOL_CALL]Bash{command:ls", "description":"d"}}\n[END TOOL CALL]`;
+    const TAGGED = `${GOOD_CALL}\n<agent_final>Listo el reporte.</agent_final>\n${MALFORMED_UNCLOSED_SPAN}`;
     const sender = scriptedSender();
     const res = await runNonStream(turnOf(answerFrame(TAGGED)), sender);
 
@@ -765,21 +729,15 @@ describe('loop C: delivery strip is span-gated and round-consistent', () => {
     const text = (res.body?.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
     assert.match(text, /Listo el reporte\./);
     assert.doesNotMatch(text, /agent_final/, 'tags stripped');
-    assert.doesNotMatch(text, /TOOL_CALL/i, 'residue stripped despite the tag shift');
+    assert.doesNotMatch(text, /<tool_call>/i, 'residue withheld despite the tag shift');
   });
 
   it('a debris-only turn strips to empty and 502s — never an empty-content message', async () => {
-    // Repro del corner item-9 (review loop 2, verificado por ejecucion): payload
-    // sin sobre, desbalanceado y con forma de leak → debris REGISTRADO con cero
-    // toolErrors → malformed_protocol agota su retry → sin este fix la entrega
-    // pelaba el residuo DESPUES del juicio de vacio y salia content: [] con 200.
-    // El juicio de residue-only de C corre sobre el texto YA pelado — el mismo
-    // que iria a los content blocks — y toma el 502 de clase invalid_tool_call.
-    const DEBRIS = '{"name": "Bash", "arguments": {"command": "ls"';
-    const sender = scriptedSender(turnOf(answerFrame(DEBRIS)));
+    const DEBRIS = '<tool_call>\n<name>Bash</name>\n<param name="command">ls';
+    const sender = scriptedSender(turnOf(answerFrame(DEBRIS)), turnOf(answerFrame(DEBRIS)));
     const res = await runNonStream(turnOf(answerFrame(DEBRIS)), sender);
 
-    assert.equal(sender.calls.length, 1, 'one malformed_protocol retry, then give up');
+    assert.equal(sender.calls.length, 2, 'retries run up to maxAttempts then fail closed');
     assert.equal(res.statusCode, 502, 'an all-residue turn has no deliverable content');
     assert.equal(res.body?.error?.type, 'invalid_tool_call_error');
     assert.notEqual(

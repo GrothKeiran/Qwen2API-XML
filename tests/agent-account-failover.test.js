@@ -8,6 +8,7 @@ process.env.ACCOUNTS = ''
 process.env.ENABLE_CLI = 'false'
 process.env.ENABLE_FILE_LOG = 'false'
 process.env.PROXY_URL = ''
+process.env.AGENT_TURN_ACCEPT_BARE_FINAL = 'false'
 
 const accountManager = require('../src/utils/account')
 const AccountRotator = require('../src/utils/account-rotator')

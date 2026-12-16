@@ -21,6 +21,8 @@
  * ids, esto se pone rojo.
  */
 
+process.env.AGENT_TURN_MAX_ATTEMPTS = '3'
+process.env.FALLBACK_CLEANER_ENABLED = 'false'
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { Readable } = require('node:stream')

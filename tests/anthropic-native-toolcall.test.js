@@ -19,6 +19,7 @@
 // node --test runs each file in its own process, so this cannot leak.
 // The config clamps this to [2, 6]; 3 keeps the cap-mutation tests short.
 process.env.AGENT_TURN_MAX_ATTEMPTS = '3';
+process.env.FALLBACK_CLEANER_ENABLED = 'false';
 
 const test = require('node:test');
 const { describe, it } = test;
@@ -514,7 +515,7 @@ describe('native function_call promotion (stream): the capture-foreign incident'
     // The native early stop (nativeBatchComplete) is untouched; this is its text-channel mirror.
     const sender = scriptedSender();
     const { served, stream } = recordingUpstream([
-      answerFrame('[TOOL CALL]{"name":"Bash","arguments":{"command":"git status"}}[END TOOL CALL]'),
+      answerFrame('<tool_call>\n<name>Bash</name>\n<param name="command">git status</param>\n</tool_call>'),
       answerFrame('Here is what I found: all clean.'),
       thinkFrame('more thought'),
       FINISHED_FRAME,
@@ -616,8 +617,8 @@ describe('native promotion (stream): same-name calls, duplicates and reopen', ()
     assert.equal(stopReasonOf(res.output), 'tool_use');
   });
 
-  it('cross-channel dedupe: a text [TOOL CALL] Bash plus the native Bash with the same args → ONE tool_use', async () => {
-    const textCall = '[TOOL CALL]{"name":"Bash","arguments":{"description":"Check git status on user\'s machine","command":"git status"}}[END TOOL CALL]';
+  it('cross-channel dedupe: a text <tool_call> Bash plus the native Bash with the same args → ONE tool_use', async () => {
+    const textCall = '<tool_call>\n<name>Bash</name>\n<param name="description">Check git status on user\'s machine</param>\n<param name="command">git status</param>\n</tool_call>';
     const sender = scriptedSender();
     let res;
     const warns = await captureWarns(async () => {
@@ -648,7 +649,7 @@ describe('native promotion (stream): gates and platform tools keep today\'s cont
   });
 
   it('name not in allowlist + not-exists frames + narration → one retry carrying the allowed names (D5 fallback)', async () => {
-    const READ_CALL = '[TOOL CALL]{"name":"Read","arguments":{"path":"a.txt"}}[END TOOL CALL]';
+    const READ_CALL = '<tool_call>\n<name>Read</name>\n<param name="path">a.txt</param>\n</tool_call>';
     const sender = scriptedSender(turnOf(answerFrame(READ_CALL)));
     const res = await runStream(
       turnOf(...nativeTurn('Bash', BASH_SNAPSHOTS), notExistsFrame('Bash'), ...NARRATION_FRAMES, FINISHED_FRAME),
@@ -728,7 +729,7 @@ describe('native promotion (stream): gates and platform tools keep today\'s cont
     assert.equal(stopReasonOf(res.output), 'tool_use');
   });
 
-  it('think-phase native frames (no function_id) are evidence, not promotion → thought_tool_call retry', async () => {
+  it('think-phase native frames (no function_id) are strictly isolated (never promoted, never trigger thought_tool_call retry)', async () => {
     const thinkNative = (snapshot) => `data: ${JSON.stringify({
       choices: [{
         delta: {
@@ -739,16 +740,15 @@ describe('native promotion (stream): gates and platform tools keep today\'s cont
         finish_reason: null
       }]
     })}\n\n`;
-    const BASH_CALL = '[TOOL CALL]{"name":"Bash","arguments":{"command":"git status"}}[END TOOL CALL]';
-    const sender = scriptedSender(turnOf(answerFrame(BASH_CALL)));
+    const sender = scriptedSender();
     const res = await runStream(
       turnOf(thinkNative(''), thinkNative(LS_ARGS), answerFrame('The status has been reviewed.')),
       sender
     );
 
-    assert.equal(sender.calls.length, 1, 'exactly one protocol-recovery retry');
-    assert.match(JSON.stringify(sender.calls[0]), /emitted inside your hidden reasoning/);
-    assert.deepEqual(toolUseNames(res.output), ['Bash'], 'the retry\'s bracket call is the only tool_use');
+    assert.equal(sender.calls.length, 0, 'strict thinking isolation never triggers thought_tool_call retry');
+    assert.deepEqual(toolUseNames(res.output), [], 'think-phase frames are never promoted to tool_use');
+    assert.equal(visibleTextOf(res.output), 'The status has been reviewed.');
     assert.doesNotMatch(res.output, /"type":"error"/);
   });
 });

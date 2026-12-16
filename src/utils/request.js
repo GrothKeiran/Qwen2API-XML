@@ -790,7 +790,10 @@ const postChatRequest = async (body, options, currentAccount, currentToken, brea
         logger.warn(`Agent 上下文附件失败，已保留最近上下文（原请求 ${contextResult.serializedBytes} bytes）`, 'REQUEST')
     }
 
-    const maxRetries = Math.max(0, parseInt(config.chatRetryCount, 10) || 0)
+    const configuredRetries = Math.max(0, parseInt(config.chatRetryCount, 10) || 0)
+    const maxRetries = options.maxTransportRetries !== undefined && options.maxTransportRetries !== null
+        ? Math.max(0, parseInt(options.maxTransportRetries, 10) || 0)
+        : configuredRetries
     const backoffMs = Math.max(0, parseInt(config.chatRetryBackoffMs, 10) || 0)
     const totalAttempts = maxRetries + 1
 

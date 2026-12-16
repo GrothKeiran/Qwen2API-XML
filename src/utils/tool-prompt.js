@@ -1,10 +1,6 @@
 const { generateUUID } = require('./tools.js');
 const { logger } = require('./logger');
 const {
-  AGENT_FINAL_OPEN,
-  AGENT_FINAL_CLOSE,
-  AGENT_BLOCKED_OPEN,
-  AGENT_BLOCKED_CLOSE,
   TOOL_CALL_OPEN,
   TOOL_CALL_CLOSE,
   // Vive en agent-turn.js (la hoja del grafo) porque el ledger de llamadas ejecutadas
@@ -13,8 +9,22 @@ const {
   // Cuerpos de los que nada es nuestro (fichero, pagina, salida de comando): misma
   // regla mas el delimitador de razonamiento. Ver la nota en agent-turn.js sobre por
   // que ese brazo no puede vivir en la regla general.
-  neutraliseUntrustedBody
+  neutraliseUntrustedBody,
+  looksLikeFabricatedToolResult
 } = require('./agent-turn.js');
+const { coerceAndValidateToolCall } = require('./tool-schema.js');
+const {
+  XML_OPEN_TAG_RE,
+  XML_THINK_OPEN_RE,
+  XML_THINK_CLOSE_RE,
+  isXmlToolCallOpenPrefix,
+  isXmlToolCallClosePrefix,
+  isXmlThinkTagPrefix,
+  findXmlToolCallClose,
+  parseXmlToolCallBlock,
+  formatToolCallAsXml,
+  hasXmlToolTagSignal
+} = require('./xml-tool-parser.js');
 
 // TOOL_CALL_OPEN / TOOL_CALL_CLOSE 从 agent-turn.js 引入：规范标记与重试提示必须锁步，
 // 换分隔符的完整理由（Qwen 平台拦截原生 <tool_call>）也写在那里。
@@ -1315,7 +1325,7 @@ const serializeToolArguments = (args) => {
   return JSON.stringify(args ?? {});
 };
 
-const compactDescription = (value, maxLength = 320) => {
+const compactDescription = (value, maxLength = 160) => {
   const text = String(value || '').replace(/\s+/g, ' ').trim();
   if (text.length <= maxLength) return text;
   return `${text.slice(0, maxLength - 1)}…`;
@@ -1341,6 +1351,7 @@ const looksLikeUnexecutedToolAction = (value) => {
 const TOOL_CALL_CLOSE_BRACKET_SCAN_RE = new RegExp(TOOL_CALL_CLOSE_BRACKET_RE.source.replace(/^\^/, ''), 'i');
 const containsOrphanProtocolResidue = (value) => {
   const text = String(value || '');
+  if (hasXmlToolTagSignal(text)) return true;
   if (TOOL_CALL_CLOSE_BRACKET_SCAN_RE.test(text)) return true;
   return isLeakedToolPayloadShape(text);
 };
@@ -1470,7 +1481,8 @@ const compressSchemaType = (schema) => {
     const requiredKeys = new Set(Array.isArray(schema.required) ? schema.required : []);
     const fields = Object.entries(schema.properties).map(([key, value]) => {
       const optional = requiredKeys.has(key) ? '' : '?';
-      const description = compactDescription(value?.description, 180);
+      // 仅保留精简必要字段描述，控制 Token 占用
+      const description = compactDescription(value?.description, 80);
       return `${key}${optional}: ${compressSchemaType(value)}${description ? ` /* ${description.replace(/\*\//g, '* /')} */` : ''}`;
     });
     return `{ ${fields.join('; ')} }`;
@@ -1500,24 +1512,6 @@ const compressToolDefinition = (tool) => {
   }
   return `- ${name}${signature}`;
 };
-
-/**
- * 折叠出来的历史标记要带序号，结果才有地址可寻。
- *
- * 真实语料（192 段 Claude Code 会话，15337 个 tool_use）里 1451 次跨回合重复调用中，
- * 925 次（63.7%）在原调用和重复之间还夹着**同名不同参**的另一次调用。二十次 Read
- * 折出来是二十个一模一样的 `[TOOL RESULT: Read]`，按消息顺序排开，没有任何东西把某个
- * 结果绑回它的调用 —— 模型分不清哪次读到的是哪个路径，于是重读。Read 同时是调用最多
- * 和重复最多的工具，正是这个 signature。
- *
- * 序号只出现在**折叠的历史**里。模型被要求写的实时标记仍然是不带任何属性的
- * TOOL_CALL_OPEN（见 buildToolSystemPrompt 里那条「marker 从不带属性」的规则，
- * 解析器与之锁步）。这里编号的是模型**读**到的过去，不是它现在要**写**的东西。
- * 即便模型照抄了编号形式，触发器只认前缀，负载照样能恢复（tool-correlation.test.js 有钉）。
- * @param {number|string} ordinal - 调用序号
- * @returns {string} 带序号的调用开标记
- */
-const numberedCallMarker = (ordinal) => TOOL_CALL_OPEN.replace(/\]$/, ` #${ordinal}]`);
 
 /**
  * 带序号的结果开标记前缀，和 TOOL_RESULT_OPEN 锁步（换分隔符时只改一处）。
@@ -1555,59 +1549,32 @@ const buildToolSystemPrompt = (tools, options = {}) => {
 
   const lines = [
     '# Tools',
-    '',
-    'You have access to the following tools. This is an Agent tool protocol, not a suggestion.',
-    '',
-    '## Available tools',
     compressed,
     '',
-    '## Output format',
-    'Emit each tool invocation as:',
-    '',
-    TOOL_CALL_OPEN,
-    '{"name": "<tool_name>", "arguments": {<json_arguments>}}',
-    TOOL_CALL_CLOSE,
-    '',
-    'Tool results come back to you as user messages in this form:',
-    '',
-    `${numberedResultOpen('n')}<tool_name>]`,
-    '<result text or JSON>',
-    TOOL_RESULT_CLOSE,
-    '',
-    'Past calls are numbered in call order; a result carries the number of the `[TOOL CALL #n]` it answers, so two calls to the same tool are told apart. Never write a number in a marker you emit.',
+    '## XML Call Format',
+    'Invoke tools using ONLY this XML block (put raw strings inside <param>; NEVER JSON-escape quotes, backslashes, or newlines; use JSON inside <param> only for object/array params):',
+    '<tool_call>',
+    '<name>tool_name</name>',
+    '<param name="param_name">raw value</param>',
+    '</tool_call>',
     '',
     'Rules:',
-    `- If the task requires reading, writing, editing, searching, shell execution, browser use, or any action covered by an available tool, your visible response MUST be a \`${TOOL_CALL_OPEN}\` block. Call the tool instead of describing the action.`,
-    '- A tool call must be the first non-whitespace content of the visible answer. Do not write “I will…”, “Let me…”, “我将…”, “正在…”, a plan, or a completion claim before it.',
-    `- The JSON inside \`${TOOL_CALL_OPEN}\` must be valid and on a single logical block.`,
-    `- Write the opening marker as exactly \`${TOOL_CALL_OPEN}\` and the closing marker as exactly \`${TOOL_CALL_CLOSE}\`, each on its own line. They never take attributes, an id, or the tool name — everything the call needs is inside the JSON.`,
-    '- Use the exact tool name listed above.',
+    '- Emit one or more <tool_call> blocks directly when a tool is needed; stop immediately after </tool_call>.',
+    '- NEVER fabricate tool results or simulate follow-up user messages.',
     ...(absentPlatformTools.length > 0
-      ? [`- Only the tools listed above exist here. ${absentPlatformTools.map(name => `\`${name}\``).join(', ')} and other platform tools are NOT available; never call them.`]
-      : []),
-    '- Provide all required arguments; omit unknown ones.',
-    `- You may emit multiple \`${TOOL_CALL_OPEN}\` blocks back-to-back when more than one tool is needed.`,
-    // Contrapeso a la linea de arriba y a la de "After every tool result...". Medido:
-    // 526 de 1.451 duplicados no tenian colision de nombre. No es una prohibicion —
-    // releer un archivo despues de editarlo es CORRECTO — asi que la excepcion viaja
-    // en la misma linea que la regla.
-    '- If the same call with the same arguments already ran, reuse its result instead of calling again — unless a preceding action could have changed it.',
-    '- After every tool result, evaluate the actual task state. If work remains, emit the next tool call. Only return a normal-language final answer after the requested task is genuinely complete or you are blocked on user input.',
-    '- Never claim that a file was changed, a command succeeded, or a result was verified unless the corresponding tool result proves it.',
-    `- Do not call nonexistent tools, fabricate tool results, wrap \`${TOOL_CALL_OPEN}\` in code fences, or mix extra commentary into a tool-call turn.`,
-    '- A non-tool response is valid only when it explicitly declares its state: use the completion or blocked wrapper below. Bare prose is invalid.',
-    `- Verified completion: ${AGENT_FINAL_OPEN}final report${AGENT_FINAL_CLOSE}`,
-    `- Requires user input/authority: ${AGENT_BLOCKED_OPEN}exact blocker${AGENT_BLOCKED_CLOSE}`,
-    '- Never emit the completion wrapper after merely finishing one intermediate tool action; continue with another tool call until every requested outcome is verified.'
+      ? [`- Only call tools listed above; built-in ${absentPlatformTools.join('/')} are unavailable.`]
+      : ['- Only call tools listed above.']),
+    '- Do not repeat an already-executed tool call unless a later action could have changed its result.',
+    '- Provide all required params with exact schema types; reply in plain text when no tool is needed.'
   ];
 
   const choice = options.tool_choice;
   if (choice === 'required') {
-    lines.push('- You MUST call at least one tool before answering.');
+    lines.push('- You MUST call at least one tool in this turn.');
   } else if (choice && typeof choice === 'object' && choice.function?.name) {
-    lines.push(`- You MUST call the tool \`${choice.function.name}\` first.`);
+    lines.push(`- You MUST call \`${choice.function.name}\` in this turn.`);
   } else if (choice === 'none') {
-    lines.push('- Do NOT call any tool for this turn; respond as plain text.');
+    lines.push('- Do NOT call any tool for this turn; reply in plain text.');
   }
 
   return lines.join('\n');
@@ -1692,11 +1659,7 @@ const foldToolMessages = (messages) => {
         const id = call?.id || `call_${generateUUID().replace(/-/g, '').slice(0, 24)}`;
         callOrdinal += 1;
         callIdToRef.set(id, { name, ordinal: callOrdinal });
-        // 提示词里写的是 {name, arguments} 两个键，这里也只写两个。多出来的 id 是
-        // <tool_call_id_1> 这一族坏标签的种子，而模型从来没有自己吐出过 id（name ×36、id ×0）。
-        // callIdToRef 仍然留着 id，用来给下面的结果消息定名**和**定址。
-        const payload = { name, arguments: args ?? {} };
-        return `${numberedCallMarker(callOrdinal)}\n${JSON.stringify(payload)}\n${TOOL_CALL_CLOSE}`;
+        return formatToolCallAsXml(name, args ?? {});
       });
       // El texto libre que el assistant escribio antes de llamar no lo escribio el fold:
       // pasa por la misma regla que un cuerpo de resultado (ver neutraliseMessageMarkers).
@@ -1747,14 +1710,367 @@ const sanitizeMarkerName = (value) => String(value || '')
   .replace(/[[\]\r\n]/g, ' ')
   .trim() || 'tool';
 
+const XML_ORPHAN_CLOSE_RE = /^<[ \t]*\/[ \t]*tool_call[ \t]*>/i;
+
 /**
- * 从完整文本中提取所有工具调用
+ * 纯 XML 块级流式解析状态机（SSE 前缀缓冲 + 思考块隔离 + 代码围栏豁免 + 快通道 Schema 校验）。
+ *
+ * 行为契约：
+ * - 正文内遇到 `<think>...</think>` / `<thinking>...</thinking>` 或 Markdown 代码围栏/行内反引号时，
+ *   内部标签原样放行，绝不识别为工具调用。
+ * - 遇到可能是 `<tool_call>` 的任意真前缀时，立即暂停向客户端推送正文并暂存缓冲区；
+ *   若后续字符确认不是工具标签，立即把缓冲内容作为普通正文放出。
+ * - 匹配 `<tool_call>` 后进入工具块缓冲态（零字节推送正文），直到闭合 `</tool_call>`：
+ *   - 快通道 XML 解析 + JSON Schema 类型转换与严格校验通过 → 一次性产出标准 `completedCalls`。
+ *   - 校验失败或流结束未闭合 → 不泄漏到正文，记入 `errors` / `recoveredText` / `failedToolSpans` / `residueSpans`，
+ *     交由慢通道 fallbackCleaner 处理或安全退回原文。
+ * - 闭合 `</tool_call>` 后，若同一 push 内紧跟非空白且不是下一个 `<tool_call` 的文本，
+ *   写入 `postCallTail` 供防抢答守卫立即检测伪造 `tool_result` 并截断上游流。
+ */
+const createXmlToolCallStreamParser = (options = {}) => {
+  const allowedToolNames = normalizeAllowedToolNames(options.allowedToolNames);
+  const toolSchemas = options.toolSchemas && typeof options.toolSchemas === 'object'
+    ? options.toolSchemas
+    : null;
+  const errors = [];
+  const warnings = [];
+  const residueSpans = [];
+  const failedToolSpans = [];
+  const code = createCodeContextTracker();
+
+  let textDeltaLength = 0;
+  let recoveredLength = 0;
+  let pendingText = '';
+  let inXmlToolCall = false;
+  let xmlOpenTag = '';
+  let xmlBuffer = '';
+  let inThinkBlock = false;
+  let emittedCallCount = 0;
+  let hadTagSignal = false;
+
+  const releaseProse = (result, text) => {
+    if (!text) return;
+    code.consume(text);
+    textDeltaLength += text.length;
+    result.textDelta += text;
+  };
+
+  const recordFailedSpan = (result, rawBlock, blockErrors) => {
+    for (const err of blockErrors) {
+      errors.push(err);
+      logToolError(err);
+    }
+    failedToolSpans.push(rawBlock);
+    residueSpans.push({
+      text: rawBlock,
+      at: recoveredLength,
+      channel: 'recovered'
+    });
+    recoveredLength += rawBlock.length;
+    result.recoveredText += rawBlock;
+  };
+
+  const drain = (chunk, result, flushing) => {
+    let buffer = chunk;
+
+    for (;;) {
+      if (inXmlToolCall) {
+        if (buffer) xmlBuffer += buffer;
+        const closed = findXmlToolCallClose(xmlBuffer, { waitForParamClose: !flushing });
+        const exceededCap = closed
+          ? closed.closeEnd > TOOL_CALL_SPAN_MAX
+          : xmlBuffer.length > TOOL_CALL_SPAN_MAX;
+        if (!closed || exceededCap) {
+          if (!flushing && !exceededCap) {
+            return;
+          }
+          const spanEnd = closed ? closed.closeEnd : xmlBuffer.length;
+          const spanBody = xmlBuffer.slice(0, spanEnd);
+          const leftover = closed ? xmlBuffer.slice(spanEnd) : '';
+          const rawBlock = xmlOpenTag + spanBody;
+          const err = {
+            type: 'truncated_tool_call',
+            raw: spanBody,
+            ...(exceededCap ? { reason: 'span exceeded buffer cap' } : {})
+          };
+          inXmlToolCall = false;
+          xmlOpenTag = '';
+          xmlBuffer = '';
+          recordFailedSpan(result, rawBlock, [err]);
+          if (leftover) {
+            buffer = leftover;
+            continue;
+          }
+          return;
+        }
+
+        const inner = xmlBuffer.slice(0, closed.closeStart);
+        const rawBlock = xmlOpenTag + xmlBuffer.slice(0, closed.closeEnd);
+        const leftover = xmlBuffer.slice(closed.closeEnd);
+        inXmlToolCall = false;
+        xmlOpenTag = '';
+        xmlBuffer = '';
+
+        const parsed = parseXmlToolCallBlock(inner, { allowedToolNames, toolSchemas });
+        if (parsed.error) {
+          const blockErrors = parsed.errors?.length ? parsed.errors : [parsed.error];
+          recordFailedSpan(result, rawBlock, blockErrors);
+        } else {
+          if (parsed.repaired) {
+            warnTool(`XML tool_call 参数经 jsonrepair 容错修复并通过 Schema 校验：${parsed.payload.name}`);
+          }
+          result.completedCalls.push(createToolCallObject(parsed.payload, emittedCallCount));
+          emittedCallCount += 1;
+          const trimmedLeftover = leftover.trimStart();
+          if (trimmedLeftover && !XML_OPEN_TAG_RE.test(trimmedLeftover) && !isXmlToolCallOpenPrefix(trimmedLeftover)) {
+            result.postCallTail += leftover;
+            // 同 chunk 内紧跟疑似伪造 tool_result：立刻停手并丢弃尾部，防止伪造结果泄漏进 textDelta
+            if (looksLikeFabricatedToolResult(leftover)) {
+              return;
+            }
+          }
+        }
+
+        buffer = leftover;
+        continue;
+      }
+
+      pendingText += buffer;
+      buffer = '';
+      if (!pendingText) return;
+
+      // 1) 正文内 <think> / <thinking> 思考块：严格隔离，绝不识别内部示例工具标签
+      if (inThinkBlock) {
+        const lt = pendingText.indexOf('<');
+        if (lt === -1) {
+          releaseProse(result, pendingText);
+          pendingText = '';
+          return;
+        }
+        if (lt > 0) {
+          releaseProse(result, pendingText.slice(0, lt));
+          pendingText = pendingText.slice(lt);
+        }
+        const closeMatch = pendingText.match(XML_THINK_CLOSE_RE);
+        if (closeMatch) {
+          inThinkBlock = false;
+          releaseProse(result, closeMatch[0]);
+          pendingText = pendingText.slice(closeMatch[0].length);
+          continue;
+        }
+        if (!flushing && isXmlThinkTagPrefix(pendingText, true)) {
+          return;
+        }
+        releaseProse(result, '<');
+        pendingText = pendingText.slice(1);
+        continue;
+      }
+
+      // 2) 代码围栏 / 行内反引号内：视为文档示例，按反引号/换行安全推进
+      if (code.inCode()) {
+        const nextStop = pendingText.search(/[`\n]/);
+        if (nextStop === -1) {
+          releaseProse(result, pendingText);
+          pendingText = '';
+          return;
+        }
+        // 把连续反引号或到换行为止放行，更新围栏状态后再重新判定
+        let end = nextStop + 1;
+        if (pendingText[nextStop] === '`') {
+          while (end < pendingText.length && pendingText[end] === '`') end += 1;
+        }
+        releaseProse(result, pendingText.slice(0, end));
+        pendingText = pendingText.slice(end);
+        continue;
+      }
+
+      // 3) 正常正文：查找下一个 '<'，兼顾反引号进入代码上下文
+      const lt = pendingText.indexOf('<');
+      const tick = pendingText.indexOf('`');
+      if (tick !== -1 && (lt === -1 || tick < lt)) {
+        let end = tick + 1;
+        while (end < pendingText.length && pendingText[end] === '`') end += 1;
+        releaseProse(result, pendingText.slice(0, end));
+        pendingText = pendingText.slice(end);
+        continue;
+      }
+
+      if (lt === -1) {
+        releaseProse(result, pendingText);
+        pendingText = '';
+        return;
+      }
+
+      if (lt > 0) {
+        releaseProse(result, pendingText.slice(0, lt));
+        pendingText = pendingText.slice(lt);
+        if (code.inCode()) continue;
+      }
+
+      // 此时 pendingText[0] === '<'
+      const thinkOpen = pendingText.match(XML_THINK_OPEN_RE);
+      if (thinkOpen) {
+        inThinkBlock = true;
+        releaseProse(result, thinkOpen[0]);
+        pendingText = pendingText.slice(thinkOpen[0].length);
+        continue;
+      }
+
+      const xmlOpen = pendingText.match(XML_OPEN_TAG_RE);
+      if (xmlOpen) {
+        hadTagSignal = true;
+        result.hadTagSignal = true;
+        inXmlToolCall = true;
+        xmlOpenTag = xmlOpen[0];
+        xmlBuffer = '';
+        buffer = pendingText.slice(xmlOpen[0].length);
+        pendingText = '';
+        continue;
+      }
+
+      // SSE 前缀缓冲：疑似 <tool_call>、</tool_call> 或 <think> 真前缀时暂停推送，等待下一个 chunk
+      if (!flushing && (
+        isXmlToolCallOpenPrefix(pendingText) ||
+        isXmlToolCallClosePrefix(pendingText) ||
+        isXmlThinkTagPrefix(pendingText, false)
+      )) {
+        return;
+      }
+
+      // 孤儿 </tool_call>：不泄漏为正文，记入残渣并置位标签信号供慢通道触发
+      const orphanClose = pendingText.match(XML_ORPHAN_CLOSE_RE);
+      if (orphanClose) {
+        hadTagSignal = true;
+        result.hadTagSignal = true;
+        recordFailedSpan(result, orphanClose[0], [{
+          type: 'malformed_xml',
+          raw: orphanClose[0],
+          reason: 'orphan </tool_call> closing tag'
+        }]);
+        pendingText = pendingText.slice(orphanClose[0].length);
+        continue;
+      }
+
+      // 确认不是工具标签前缀：放回普通正文
+      releaseProse(result, '<');
+      pendingText = pendingText.slice(1);
+    }
+  };
+
+  const push = (chunk) => {
+    const result = {
+      textDelta: '',
+      recoveredText: '',
+      completedCalls: [],
+      hadTagSignal: false,
+      postCallTail: ''
+    };
+    if (typeof chunk !== 'string' || chunk.length === 0) return result;
+    drain(chunk, result, false);
+    if (hadTagSignal) result.hadTagSignal = true;
+    return result;
+  };
+
+  const flush = () => {
+    const result = {
+      textDelta: '',
+      recoveredText: '',
+      completedCalls: [],
+      hadTagSignal: false,
+      postCallTail: ''
+    };
+    drain('', result, true);
+    if (hadTagSignal) result.hadTagSignal = true;
+    return result;
+  };
+
+  return {
+    push,
+    flush,
+    hasPendingCall: () => inXmlToolCall || pendingText.length > 0,
+    hasEmittedAnyCall: () => emittedCallCount > 0,
+    hasParseError: () => errors.length > 0,
+    getErrors: () => [...errors],
+    hasTriggeredWithoutCall: () => warnings.some(w => w.type === 'triggered_unrecovered'),
+    getWarnings: () => [...warnings],
+    getResidueSpans: () => residueSpans.map(span => ({ ...span })),
+    hasToolTagSignal: () => hadTagSignal,
+    getFailedToolSpans: () => [...failedToolSpans],
+    getTextDeltaLength: () => textDeltaLength
+  };
+};
+
+/**
+ * 从完整文本中提取所有工具调用（以纯 XML 块级协议为主引擎，思考块与代码块严格隔离）。
+ * 兼容旧方括号 `[TOOL CALL]` 仅当文本无任何 XML `<tool_call>` 标记时生效。
  * @param {string} fullText - 模型完整输出
  * @param {Object} [options]
  * @param {Set<string>|Array<string>} [options.allowedToolNames]
- * @returns {{ cleanedText: string, toolCalls: Array<Object>, errors: Array<Object>, warnings: Array<Object> }}
+ * @param {Object<string, Object>} [options.toolSchemas]
+ * @returns {{
+ *   cleanedText: string,
+ *   toolCalls: Array<Object>,
+ *   errors: Array<Object>,
+ *   warnings: Array<Object>,
+ *   residueSpans: Array<Object>,
+ *   hadTagSignal: boolean,
+ *   failedToolSpans: Array<string>
+ * }}
  */
 const parseToolCallsFromText = (fullText, options = {}) => {
+  if (typeof fullText !== 'string' || fullText.length === 0) {
+    return {
+      cleanedText: '',
+      toolCalls: [],
+      errors: [],
+      warnings: [],
+      residueSpans: [],
+      hadTagSignal: false,
+      failedToolSpans: []
+    };
+  }
+
+  // 默认流式与非流式 100% 统一走纯 XML 解析器，避免行为分裂；
+  // 仅当调用方显式要求 allowLegacyBracket 时才兼容旧方括号协议。
+  const hasXmlTag = /<[ \t]*\/?[ \t]*tool_call\b/i.test(fullText);
+  const hasLegacyBracket = /\[[ \t]{0,4}tool[ \t_-]{1,2}calls?/i.test(fullText);
+  if (options.allowLegacyBracket === true && !hasXmlTag && hasLegacyBracket) {
+    const legacy = parseLegacyToolCallsFromText(fullText, options);
+    return {
+      ...legacy,
+      hadTagSignal: legacy.toolCalls.length > 0 || legacy.errors.length > 0 || legacy.residueSpans.length > 0,
+      failedToolSpans: legacy.residueSpans.map(s => s.text)
+    };
+  }
+
+  const streamParser = createXmlToolCallStreamParser(options);
+  const pushed = streamParser.push(fullText);
+  const flushed = streamParser.flush();
+  const rawCleaned = `${pushed.textDelta}${flushed.textDelta}`;
+  const trimmedCleanedText = rawCleaned.trim();
+  const toolCalls = [...pushed.completedCalls, ...flushed.completedCalls]
+    .map((call, index) => ({ ...call, index }));
+  const errors = streamParser.getErrors();
+  const warnings = streamParser.getWarnings();
+  const failedToolSpans = streamParser.getFailedToolSpans();
+  const hadTagSignal = streamParser.hasToolTagSignal() || hasXmlToolTagSignal(rawCleaned);
+
+  // 登记文本坐标系内的孤儿残渣（仅用于交付层剥离；不改动检测输入）
+  const residueSpans = [];
+  recordOrphanBracketClosers(trimmedCleanedText, residueSpans);
+
+  return {
+    cleanedText: trimmedCleanedText,
+    toolCalls,
+    errors,
+    warnings,
+    residueSpans,
+    hadTagSignal,
+    failedToolSpans
+  };
+};
+
+const parseLegacyToolCallsFromText = (fullText, options = {}) => {
   const allowedToolNames = normalizeAllowedToolNames(options.allowedToolNames);
   // 无非空白名单就无抢救：名字闸门在旧语义下放行一切，抢救会给未声明的名字
   // 捏出 tool_use。正则触发器保持旧行为。
@@ -2157,18 +2473,13 @@ const parseToolCallsFromText = (fullText, options = {}) => {
 };
 
 /**
- * 创建增量式工具调用流解析器
- * 接收 content delta，识别 tool_call 触发器与其后窗口内的 JSON 负载，
- * 对外吐出文本增量与已完成的工具调用对象。
- * 与 parseToolCallsFromText 共用触发器、闸门、窗口和负载抽取器；缓冲各管各的。
- * @returns {{
- *   push: (chunk: string) => { textDelta: string, recoveredText: string, completedCalls: Array<Object> },
- *   flush: () => { textDelta: string, recoveredText: string, completedCalls: Array<Object> },
- *   hasPendingCall: () => boolean,
- *   hasEmittedAnyCall: () => boolean
- * }} 解析器实例
+ * 创建增量式工具调用流解析器（纯 XML 块级协议 + SSE 前缀缓冲 + 思考块隔离）。
  */
-const createToolCallStreamParser = (options = {}) => {
+const createToolCallStreamParser = (options = {}) => createXmlToolCallStreamParser(options);
+
+// 保留旧版方括号流解析器定义（内部备用，不再作为主路径导出）
+// eslint-disable-next-line no-unused-vars
+const createLegacyToolCallStreamParser = (options = {}) => {
   const allowedToolNames = normalizeAllowedToolNames(options.allowedToolNames);
   // 与整段路径同一条规则：无非空白名单就无抢救（名字闸门在旧语义下放行一切）。
   const salvage = !!allowedToolNames;
@@ -2842,13 +3153,16 @@ const createNativeToolCallAccumulator = (options = {}) => {
       return;
     }
     if (toolSchemas && Object.prototype.hasOwnProperty.call(toolSchemas, call.name)) {
-      const schema = toolSchemas[call.name];
-      const required = Array.isArray(schema?.required) ? schema.required : [];
-      const missing = required.filter(key => !Object.prototype.hasOwnProperty.call(parsed, key));
-      if (missing.length) {
-        errors.push({ type: 'schema_mismatch', name: call.name, missing });
+      const checked = coerceAndValidateToolCall(call.name, parsed, {
+        allowedToolNames,
+        toolSchemas,
+        isRawXmlParams: false
+      });
+      if (!checked.valid) {
+        errors.push(...checked.errors);
         return;
       }
+      const schema = toolSchemas[call.name];
       const properties = schema?.properties;
       if (properties && typeof properties === 'object') {
         const extra = Object.keys(parsed).filter(key => !Object.prototype.hasOwnProperty.call(properties, key));
@@ -3030,7 +3344,12 @@ module.exports = {
   foldToolMessages,
   parseToolCallsFromText,
   createToolCallStreamParser,
+  createXmlToolCallStreamParser,
   createNativeToolCallAccumulator,
+  parseXmlToolCallBlock,
+  isXmlToolCallOpenPrefix,
+  hasXmlToolTagSignal,
+  coerceAndValidateToolCall,
   looksLikeUnexecutedToolAction,
   containsOrphanProtocolResidue,
   // 单一来源的负载形状谓词与开端识别器：残渣检测、合成开端、测试共用同一份。

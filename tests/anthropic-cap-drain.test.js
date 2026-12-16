@@ -136,7 +136,7 @@ const READ_SCHEMA_ANTHROPIC = {
 };
 
 const readCall = (file) =>
-  `[TOOL CALL]${JSON.stringify({ name: 'Read', arguments: { file_path: file } })}[END TOOL CALL]`;
+  `<tool_call>\n<name>Read</name>\n<param name="file_path">${file}</param>\n</tool_call>`;
 
 /**
  * El delta descontrolado: la llamada duplicada (que corta por la regla (a)) seguida de 40

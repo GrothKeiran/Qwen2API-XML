@@ -65,25 +65,36 @@ const config = {
     // chat 请求重试配置（运行时可被 web UI 覆盖，见 src/utils/data-persistence.js#loadSettings）
     chatRetryCount: Math.max(0, parseInt(process.env.CHAT_RETRY_COUNT, 10) || 1),
     chatRetryBackoffMs: Math.max(0, parseInt(process.env.CHAT_RETRY_BACKOFF_MS, 10) || 400),
-    // Agent 回合协议纠正次数。这里是一次 HTTP 回合内的上游生成尝试总数，
-    // 与传输错误重试分开；耗尽后必须显式失败，绝不能伪装成 finish_reason=stop。
-    agentTurnMaxAttempts: Math.min(
-        6,
-        Math.max(2, parseInt(process.env.AGENT_TURN_MAX_ATTEMPTS, 10) || 3)
-    ),
+    // Agent 回合协议纠正次数（一次 HTTP 回合内的上游生成尝试总数，与传输错误重试分开）。
+    // 允许配置为 1（范围 1..6，默认 1）：设为 1 时彻底关闭同回合向上游 Qwen 重复发包的重试逻辑，
+    // 异常工具格式修复交由 src/lib/fallbackCleaner.js 慢通道兜底。
+    agentTurnMaxAttempts: (() => {
+        const raw = parseInt(process.env.AGENT_TURN_MAX_ATTEMPTS, 10)
+        return Number.isFinite(raw) ? Math.min(6, Math.max(1, raw)) : 1
+    })(),
     // Anthropic 与 OpenAI 两条路径共用：一轮 attempt 里文本通道工具调用的上限（默认 24，钳在 4..256）。
-    // 模型在叙述的 [TOOL CALL] 之后失控（同一调用重复上百次 / 幻想整段 agent 会话）时，
+    // 模型在叙述的 <tool_call> 之后失控（同一调用重复上百次 / 幻想整段 agent 会话）时，
     // 第 N 个已放行的调用之后立刻终止上游；非数字按默认处理，越界钳位而非回退默认。
     agentTurnMaxToolCalls: (() => {
         const raw = parseInt(process.env.AGENT_TURN_MAX_TOOL_CALLS, 10)
         return Number.isFinite(raw) ? Math.min(256, Math.max(4, raw)) : 24
     })(),
-    // 面向 Anthropic 风格客户端的回合门禁放宽开关，默认关闭，严格模式行为不变。
-    // Anthropic Messages API 允许同一条 assistant 消息同时携带 text 与 tool_use，
-    // 所以一个完全合规的 Anthropic 客户端在严格模式下反而会被判为无效回合。
-    agentTurnAllowProseWithTools: process.env.AGENT_TURN_ALLOW_PROSE_WITH_TOOLS === 'true',
-    // 把没有 <agent_final> 包装但确有可见正文的回合视为正常结束，而不是 bare。
-    agentTurnAcceptBareFinal: process.env.AGENT_TURN_ACCEPT_BARE_FINAL === 'true',
+    // 允许同一条 assistant 回复同时携带正文与工具调用（默认 true，对齐 XML 流式前缀缓冲与 Anthropic 语义；显式设 false 可回退严格模式）。
+    agentTurnAllowProseWithTools: process.env.AGENT_TURN_ALLOW_PROSE_WITH_TOOLS !== 'false',
+    // 允许无 <agent_final> 包装的普通正文正常结束（默认 true，与精简 XML 协议和慢通道安全退回原始文本一致；显式设 false 可回退旧严格模式）。
+    agentTurnAcceptBareFinal: process.env.AGENT_TURN_ACCEPT_BARE_FINAL !== 'false',
+    // 当客户端请求携带 tools[]（且未显式要求开启搜索）时，强制关闭 Qwen 网页端内置联网搜索、
+    // 代码解释器、画布/Artifacts 等内置功能开关，防止模型绕开 XML 工具协议。
+    forceDisableWebToolsWhenAgent: process.env.FORCE_DISABLE_WEB_TOOLS_WHEN_AGENT !== 'false',
+    // 慢通道兜底清洗模块（src/lib/fallbackCleaner.js）：外部 OpenAI 兼容小模型受限解码配置
+    fallbackCleanerEnabled: process.env.FALLBACK_CLEANER_ENABLED !== 'false',
+    fallbackCleanerBaseUrl: String(process.env.FALLBACK_CLEANER_BASE_URL || '').trim(),
+    fallbackCleanerApiKey: String(process.env.FALLBACK_CLEANER_API_KEY || '').trim(),
+    fallbackCleanerModel: String(process.env.FALLBACK_CLEANER_MODEL || '').trim(),
+    fallbackCleanerTimeoutMs: (() => {
+        const raw = parseInt(process.env.FALLBACK_CLEANER_TIMEOUT_MS, 10)
+        return Number.isFinite(raw) && raw > 0 ? Math.max(500, raw) : 8000
+    })(),
     // chat.qwen.ai 的 WAF 会在 JSON 请求体接近 128 KiB 时返回 captcha。
     // 提前把 Agent 全量历史外置成文本文档，给协议头和当前回合留出安全余量。
     agentContextFileThresholdBytes: Math.max(

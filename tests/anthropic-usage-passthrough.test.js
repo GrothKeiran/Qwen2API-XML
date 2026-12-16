@@ -17,6 +17,7 @@ process.env.API_KEY = 'usage-test-key';
 process.env.DATA_SAVE_MODE = 'none';
 process.env.ACCOUNTS = '';
 process.env.ENABLE_CLI = 'false';
+process.env.AGENT_TURN_MAX_ATTEMPTS = '3';
 
 // Sin red en tests: los parches de require-cache van ANTES de requerir el controller
 // (anthropic.js captura sendChatRequest por destructuring en su primer require).

@@ -40,6 +40,7 @@
 process.env.AGENT_TURN_MAX_ATTEMPTS = '3'
 process.env.AGENT_TURN_ALLOW_PROSE_WITH_TOOLS = 'false'
 process.env.AGENT_TURN_ACCEPT_BARE_FINAL = 'false'
+process.env.FALLBACK_CLEANER_ENABLED = 'false'
 process.env.LEGACY_REASONING_IN_CONTENT = 'false'
 // Sin cuentas que cargar: en DATA_SAVE_MODE=none un ACCOUNTS no vacío dispara logins reales
 // al importar utils/account.js (que los controllers cargan).
@@ -64,8 +65,14 @@ const TOOL_SCHEMAS = {
 
 const BASE_PROMPT = 'CORPUS-BASE-PROMPT: do the task'
 
-/** Marcador canónico del protocolo de texto: el mismo que enseña el prompt de agente. */
-const textCall = (name, argsJson) => `[TOOL CALL]{"name":"${name}","arguments":${argsJson}}[END TOOL CALL]`
+/** Marcador canónico del protocolo de texto: el XML puro que enseña el prompt de agente. */
+const textCall = (name, argsJson) => {
+  const args = JSON.parse(argsJson)
+  const params = Object.entries(args)
+    .map(([k, v]) => `<param name="${k}">${typeof v === 'string' ? v : JSON.stringify(v)}</param>`)
+    .join('\n')
+  return `<tool_call>\n<name>${name}</name>\n${params}\n</tool_call>`
+}
 const READ_CALL = textCall('Read', '{"file_path":"a.txt"}')
 
 // ─────────────────────────── builders de frames ───────────────────────────
@@ -519,9 +526,9 @@ const SCENARIOS = [
   },
   {
     id: 'thought_tool_call',
-    group: 'retry',
-    title: 'a call leaked into the reasoning phase',
-    targets: { 'openai.stream': [], 'openai.nonstream': [], 'anthropic.stream': ['thought_tool_call'], 'anthropic.nonstream': ['thought_tool_call'] },
+    group: 'accept',
+    title: 'a call inside the reasoning phase is strictly isolated (never executed or retried)',
+    targets: { 'openai.stream': [], 'openai.nonstream': [], 'anthropic.stream': [], 'anthropic.nonstream': [] },
     applicable: { openai: false, anthropic: true },
     rounds: [[think(READ_CALL), answer('I have read the file and here is my summary.'), STOP], RECOVERY_ROUND, RECOVERY_ROUND]
   },

@@ -216,7 +216,9 @@ describe('image passthrough: assembled Anthropic upstream body', () => {
         models: ['qwen3.8-max'], model: '', chat_type: 't2t',
         feature_config: {
           output_schema: 'phase', thinking_enabled: false, research_mode: 'normal',
-          auto_thinking: true, thinking_mode: 'Auto', thinking_format: 'summary', auto_search: true
+          auto_thinking: true, thinking_mode: 'Auto', thinking_format: 'summary',
+          auto_search: false, web_search: false, search: false,
+          code_interpreter: false, artifacts: false, enable_artifacts: false
         },
         extra: { meta: { subChatType: 't2t' } },
         sub_chat_type: 't2t'

@@ -15,6 +15,7 @@
 // Config se congela al importarse y el presupuesto sale de ahí cuando la petición no trae
 // uno, así que el pin va antes de cualquier require que lo arrastre.
 process.env.AGENT_TURN_MAX_ATTEMPTS = '2'
+process.env.FALLBACK_CLEANER_ENABLED = 'false'
 process.env.DATA_SAVE_MODE = 'none'
 process.env.ACCOUNTS = ''
 process.env.LEGACY_REASONING_IN_CONTENT = 'false'
