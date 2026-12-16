@@ -35,7 +35,7 @@ const axiosStub = {
   },
   post: async (url, data, requestConfig) => {
     calls.push(url)
-    if (url.endsWith('/api/v1/files/getstsToken')) {
+    if (url.endsWith('/api/v2/files/getstsToken')) {
       stsCalls.push({ data, requestConfig });
       if (stsFailuresRemaining > 0) {
         stsFailuresRemaining -= 1;
@@ -44,14 +44,17 @@ const axiosStub = {
       return {
         status: 200,
         data: {
-          access_key_id: 'test-access-key',
-          access_key_secret: 'test-access-secret',
-          security_token: 'test-security-token',
-          file_url: 'https://example.invalid/upload.txt',
-          file_path: 'test/upload.txt',
-          bucketname: 'upload-proxy-test',
-          region: 'oss-cn-hangzhou',
-          file_id: 'upload-proxy-file'
+          success: true,
+          data: {
+            access_key_id: 'test-access-key',
+            access_key_secret: 'test-access-secret',
+            security_token: 'test-security-token',
+            file_url: 'https://example.invalid/upload.txt',
+            file_path: 'test/upload.txt',
+            bucketname: 'upload-proxy-test',
+            region: 'oss-cn-hangzhou',
+            file_id: 'upload-proxy-file'
+          }
         }
       };
     }

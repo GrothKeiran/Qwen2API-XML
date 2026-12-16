@@ -10,12 +10,53 @@ const config = require('../config/index.js')
 // 配置常量
 const UPLOAD_CONFIG = {
     get stsTokenUrl() {
+        return `${getChatBaseUrl()}/api/v2/files/getstsToken`
+    },
+    get legacyStsTokenUrl() {
         return `${getChatBaseUrl()}/api/v1/files/getstsToken`
     },
     maxRetries: 3,
     timeout: 30000,
     maxFileSize: 100 * 1024 * 1024, // 100MB
     retryDelay: 1000
+}
+
+const isLegacyFallbackStatus = (status) => status === 404 || status === 405
+
+const stripBearerPrefix = (authToken) => String(authToken || '').replace(/^Bearer\s+/i, '').trim()
+
+/**
+ * 解析并校验 STS 返回的 OSS endpoint。
+ * 优先读取 stsData.endpoint（兼容纯主机名和带协议的 URL，禁止非法协议/userinfo/路径），
+ * 缺失时回退为 `${region}.aliyuncs.com`。
+ * @param {Object} stsData
+ * @returns {string}
+ */
+const resolveOssEndpoint = (stsData) => {
+    const rawEndpoint = typeof stsData?.endpoint === 'string' ? stsData.endpoint.trim() : ''
+    if (rawEndpoint) {
+        const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(rawEndpoint)
+        const candidate = hasScheme ? rawEndpoint : `https://${rawEndpoint}`
+        let parsed
+        try {
+            parsed = new URL(candidate)
+        } catch (error) {
+            throw new Error(`STS 返回了非法的 OSS endpoint: ${rawEndpoint}`, { cause: error })
+        }
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            throw new Error(`STS 返回了不受支持的 OSS endpoint 协议: ${parsed.protocol}`)
+        }
+        if (!parsed.hostname || parsed.username || parsed.password || (parsed.pathname && parsed.pathname !== '/')) {
+            throw new Error(`STS 返回了不受信任的 OSS endpoint: ${rawEndpoint}`)
+        }
+        return parsed.protocol === 'http:' ? `http://${parsed.host}` : parsed.host
+    }
+
+    const rawRegion = typeof stsData?.region === 'string' ? stsData.region.trim() : ''
+    if (rawRegion) {
+        return `${rawRegion}.aliyuncs.com`
+    }
+    return ''
 }
 
 // 支持的文件类型
@@ -61,14 +102,19 @@ const getSimpleFileType = (mimeType) => {
  */
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 
-const createAuthorizedHeaders = (authToken, account) => {
-    // Antidetect: per-account fingerprint headers replace static UA
-    const base = buildRequestHeaders(account, {
+const createAuthorizedHeaders = (authToken, account, requestId = generateUUID()) => {
+    const rawToken = stripBearerPrefix(authToken)
+    const bearerToken = authToken.startsWith('Bearer ') ? authToken : `Bearer ${rawToken}`
+    // Antidetect: per-account fingerprint headers with full chatBaseUrl context & unique x-request-id
+    return buildRequestHeaders(account, {
+        chatBaseUrl: getChatBaseUrl(),
+        token: rawToken,
+        accept: 'application/json',
         extra: {
-            'Authorization': authToken.startsWith('Bearer ') ? authToken : `Bearer ${authToken}`
+            'Authorization': bearerToken,
+            'x-request-id': requestId
         }
     })
-    return base
 }
 
 const unwrapApiData = (response) => {
@@ -101,55 +147,59 @@ const requestStsToken = async (filename, filesize, filetypeSimple, authToken, re
             throw new Error(`文件大小超出限制，最大允许 ${UPLOAD_CONFIG.maxFileSize / 1024 / 1024}MB`)
         }
 
-        const requestId = generateUUID()
-        const bearerToken = authToken.startsWith('Bearer ') ? authToken : `Bearer ${authToken}`
-
-        // Antidetect: per-account fingerprint headers replace static UA
-        const baseHeaders = buildRequestHeaders(account, {
-            extra: {
-                'Authorization': bearerToken,
-                'x-request-id': requestId
-            }
-        })
-        const headers = baseHeaders
-
         const payload = {
             filename,
             filesize,
             filetype: filetypeSimple
         }
 
-        const requestConfig = {
-            headers,
-            timeout: UPLOAD_CONFIG.timeout
+        const buildStsRequestConfig = () => {
+            const cfg = {
+                headers: createAuthorizedHeaders(authToken, account, generateUUID()),
+                timeout: UPLOAD_CONFIG.timeout
+            }
+            applyProxyToAxiosConfig(cfg, account)
+            return cfg
         }
-
-        applyProxyToAxiosConfig(requestConfig, account);
 
         logger.info(`请求STS Token: ${filename} (${filesize} bytes, ${filetypeSimple})`, 'UPLOAD', '🎫')
 
-        const response = await axios.post(UPLOAD_CONFIG.stsTokenUrl, payload, requestConfig)
+        let response
+        try {
+            response = await axios.post(UPLOAD_CONFIG.stsTokenUrl, payload, buildStsRequestConfig())
+        } catch (primaryError) {
+            if (isLegacyFallbackStatus(primaryError?.response?.status)) {
+                logger.warn(
+                    `STS v2 接口返回 ${primaryError.response.status}，回退至兼容接口 /api/v1/files/getstsToken`,
+                    'UPLOAD'
+                )
+                response = await axios.post(UPLOAD_CONFIG.legacyStsTokenUrl, payload, buildStsRequestConfig())
+            } else {
+                throw primaryError
+            }
+        }
 
         if (response.status === 200 && response.data) {
             if (response.data.success === false) {
-                throw new Error(response.data?.data?.message || response.data?.message || 'STS Token 请求被上游拒绝')
+                throw new Error(response.data?.data?.details || response.data?.data?.message || response.data?.message || 'STS Token 请求被上游拒绝')
             }
-            // 同时兼容旧版直接字段与 FE 0.2.81 的 {success,data} 包装。
+            // 同时兼容旧版直接字段与 FE 0.3.x 的 {success,data} 包装。
             const stsData = unwrapApiData(response)
 
-            // 验证响应数据完整性
+            // 验证响应数据完整性（绝不把临时密钥打印到日志）
             const credentials = {
-                access_key_id: stsData.access_key_id,
-                access_key_secret: stsData.access_key_secret,
-                security_token: stsData.security_token
+                access_key_id: stsData?.access_key_id,
+                access_key_secret: stsData?.access_key_secret,
+                security_token: stsData?.security_token
             }
 
+            const endpoint = resolveOssEndpoint(stsData)
             const fileInfo = {
-                url: stsData.file_url,
-                path: stsData.file_path,
-                bucket: stsData.bucketname,
-                endpoint: stsData.region + '.aliyuncs.com',
-                id: stsData.file_id
+                url: stsData?.file_url,
+                path: stsData?.file_path,
+                bucket: stsData?.bucketname,
+                endpoint,
+                id: stsData?.file_id
             }
 
             // 检查必要字段
@@ -409,14 +459,15 @@ const parseUploadedTextFile = async (fileId, authToken, account, options = {}) =
     const egress = describeEgress(account)
 
     const baseUrl = getChatBaseUrl()
-    const requestConfig = applyProxyToAxiosConfig({
-        headers: createAuthorizedHeaders(authToken, account),
-        timeout: Math.max(1000, Number(options.timeoutMs) || 30000)
-    }, account)
+    const timeout = Math.max(1000, Number(options.timeoutMs) || 30000)
 
     // Transport failures (dead proxy, reset, timeout) never reach the JSON checks in
     // throwIfParseServiceFailed; tag them with the egress too, or a burnt proxy logs as a bare ECONNRESET.
     const postViaEgress = async (path, body) => {
+        const requestConfig = applyProxyToAxiosConfig({
+            headers: createAuthorizedHeaders(authToken, account, generateUUID()),
+            timeout
+        }, account)
         try {
             return await axios.post(`${baseUrl}${path}`, body, requestConfig)
         } catch (error) {
@@ -617,6 +668,8 @@ const uploadAgentContextFile = async (text, authToken, account, options = {}) =>
 
 module.exports = {
     uploadFileToQwenOss,
+    requestStsToken,
+    resolveOssEndpoint,
     parseUploadedTextFile,
     buildChatFileDescriptor,
     uploadAgentContextFile,

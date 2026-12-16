@@ -117,7 +117,7 @@ const getProxyTransport = (proxyAgent) => {
                 signal: requestConfig.signal,
                 headersTimeout: requestConfig.timeout || undefined,
                 bodyTimeout: requestConfig.timeout || undefined,
-                maxRedirections: 20
+                maxRedirections: requestConfig.maxRedirects !== undefined ? requestConfig.maxRedirects : 20
             });
         } catch (error) {
             throw axios.AxiosError.from(error, UNDICI_ERROR_CODES[error.code] || error.code || axios.AxiosError.ERR_NETWORK, requestConfig);
@@ -300,17 +300,72 @@ const invalidateProxyAgent = (url) => {
     }
 }
 
+const OFFICIAL_AUTH_HOSTS = Object.freeze({
+    'chat.qwen.ai': 'https://auth.qwen.ai',
+    'qwen.ai': 'https://auth.qwen.ai',
+    'chat.qwen.com': 'https://auth.qwen.com',
+    'qwen.com': 'https://auth.qwen.com'
+})
+
+const normalizeHttpBaseUrl = (raw, label) => {
+    const trimmed = String(raw || '').trim()
+    let parsed
+    try {
+        parsed = new URL(trimmed)
+    } catch (error) {
+        throw new Error(`Invalid ${label}: "${trimmed}" is not a valid URL`, { cause: error })
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error(`Invalid ${label}: protocol must be http: or https: (got ${parsed.protocol})`)
+    }
+    return trimmed.replace(/\/+$/, '')
+}
+
 /**
  * Get Chat API base URL.
  * @returns {string}
  */
-const getChatBaseUrl = () => config.qwenChatProxyUrl
+const getChatBaseUrl = () => {
+    const raw = config.qwenChatProxyUrl || 'https://chat.qwen.ai'
+    return normalizeHttpBaseUrl(raw, 'QWEN_CHAT_PROXY_URL')
+}
+
+/**
+ * Pure resolver for Qwen Auth API base URL.
+ * Priority: explicit authProxyUrl > exact official host mapping > chatBaseUrl (preserving reverse-proxy path prefix).
+ * @param {string} chatBaseUrl
+ * @param {string|null|undefined} [authProxyUrl]
+ * @returns {string}
+ */
+const resolveAuthBaseUrl = (chatBaseUrl, authProxyUrl) => {
+    if (authProxyUrl !== undefined && authProxyUrl !== null && String(authProxyUrl).trim() !== '') {
+        return normalizeHttpBaseUrl(authProxyUrl, 'QWEN_AUTH_PROXY_URL')
+    }
+    const normalizedChat = normalizeHttpBaseUrl(chatBaseUrl || 'https://chat.qwen.ai', 'QWEN_CHAT_PROXY_URL')
+    const parsed = new URL(normalizedChat)
+    const hostname = parsed.hostname.toLowerCase()
+    const hasCustomPrefix = parsed.pathname && parsed.pathname !== '/'
+    const isDefaultHttpsPort = parsed.protocol === 'https:' && (parsed.port === '' || parsed.port === '443')
+    if (!hasCustomPrefix && isDefaultHttpsPort && Object.prototype.hasOwnProperty.call(OFFICIAL_AUTH_HOSTS, hostname)) {
+        return OFFICIAL_AUTH_HOSTS[hostname]
+    }
+    return normalizedChat
+}
+
+/**
+ * Get Auth API base URL (auth.qwen.ai / auth.qwen.com for official chat hosts, or explicit/custom proxy).
+ * @returns {string}
+ */
+const getAuthBaseUrl = () => resolveAuthBaseUrl(getChatBaseUrl(), config.qwenAuthProxyUrl)
 
 /**
  * Get CLI API base URL.
  * @returns {string}
  */
-const getCliBaseUrl = () => config.qwenCliProxyUrl
+const getCliBaseUrl = () => {
+    const raw = config.qwenCliProxyUrl || 'https://portal.qwen.ai'
+    return normalizeHttpBaseUrl(raw, 'QWEN_CLI_PROXY_URL')
+}
 
 /**
  * Apply proxy settings to axios request config.
@@ -352,6 +407,8 @@ module.exports = {
     getProxyAgent,
     invalidateProxyAgent,
     getChatBaseUrl,
+    getAuthBaseUrl,
+    resolveAuthBaseUrl,
     getCliBaseUrl,
     applyProxyToAxiosConfig,
     getProxyTransport,

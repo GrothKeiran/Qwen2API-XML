@@ -82,21 +82,26 @@ async function main() {
   const upstreamServer = createServer((request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname
     response.setHeader('Content-Type', 'application/json')
-    if (pathname === '/api/v1/auths/signin') {
+    if (pathname === '/api/v2/auths/signin') {
       let body = ''
       request.setEncoding('utf8')
       request.on('data', chunk => { body += chunk })
       request.on('end', () => {
         const account = smokeAccounts.find(candidate => candidate.email === JSON.parse(body).email)
-        response.end(JSON.stringify({ token: account?.token }))
+        response.end(JSON.stringify({ success: true, data: { access_token: account?.token } }))
       })
       return
     }
     request.resume()
-    if (pathname === '/api/models') {
-      response.end(JSON.stringify({ data: [{
-        id: MODEL, name: MODEL, info: { meta: { chat_type: ['t2t'], abilities: {} } }
-      }] }))
+    if (pathname === '/api/v2/models/' || pathname === '/api/v2/models') {
+      response.end(JSON.stringify({
+        success: true,
+        data: {
+          data: [{
+            id: MODEL, name: MODEL, info: { meta: { chat_type: ['t2t'], abilities: {} } }
+          }]
+        }
+      }))
     } else if (pathname === '/api/v2/chats/new') {
       response.end(JSON.stringify({ data: { id: 'smoke-chat' } }))
     } else if (pathname === '/api/v2/chat/completions') {

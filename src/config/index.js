@@ -1,6 +1,56 @@
 const dotenv = require('dotenv')
 dotenv.config()
 
+const DEFAULT_QWEN_WEB_VERSION = '0.3.65'
+const QWEN_WEB_VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/
+
+/**
+ * 解析并校验 Qwen Web 前端版本号（请求头 Version）。
+ * 允许空值回退默认值；显式配置非法值时直接报错，防止注入无效请求头。
+ * @param {string|undefined} raw
+ * @returns {string}
+ */
+const parseQwenWebVersion = (raw = process.env.QWEN_WEB_VERSION) => {
+    if (raw === undefined || raw === null) {
+        return DEFAULT_QWEN_WEB_VERSION
+    }
+    const trimmed = String(raw).trim()
+    if (!trimmed) {
+        return DEFAULT_QWEN_WEB_VERSION
+    }
+    if (!QWEN_WEB_VERSION_RE.test(trimmed)) {
+        throw new Error(`Invalid QWEN_WEB_VERSION "${trimmed}": expected semver-like version (e.g. 0.3.65)`)
+    }
+    return trimmed
+}
+
+/**
+ * 解析并校验可选的上游基础 URL（如 QWEN_AUTH_PROXY_URL）。
+ * 空值返回 null；非空值必须为合法的 http/https URL，去除尾部斜杠并保留路径前缀。
+ * @param {string|undefined} raw
+ * @param {string} envName
+ * @returns {string|null}
+ */
+const parseOptionalBaseUrl = (raw, envName = 'URL') => {
+    if (raw === undefined || raw === null) {
+        return null
+    }
+    const trimmed = String(raw).trim()
+    if (!trimmed) {
+        return null
+    }
+    let parsed
+    try {
+        parsed = new URL(trimmed)
+    } catch (error) {
+        throw new Error(`Invalid ${envName}: "${trimmed}" is not a valid URL`, { cause: error })
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error(`Invalid ${envName}: protocol must be http: or https: (got ${parsed.protocol})`)
+    }
+    return trimmed.replace(/\/+$/, '')
+}
+
 /**
  * 解析API_KEY环境变量，支持逗号分隔的多个key
  * @returns {Object} 包含apiKeys数组和adminKey的对象
@@ -56,8 +106,11 @@ const config = {
     maxLogFileSize: parseInt(process.env.MAX_LOG_FILE_SIZE) || 10,
     maxLogFiles: parseInt(process.env.MAX_LOG_FILES) || 5,
     // 自定义反代URL配置
-    qwenChatProxyUrl: process.env.QWEN_CHAT_PROXY_URL || "https://chat.qwen.ai",
-    qwenCliProxyUrl: process.env.QWEN_CLI_PROXY_URL || "https://portal.qwen.ai",
+    qwenChatProxyUrl: parseOptionalBaseUrl(process.env.QWEN_CHAT_PROXY_URL, 'QWEN_CHAT_PROXY_URL') || "https://chat.qwen.ai",
+    qwenAuthProxyUrl: parseOptionalBaseUrl(process.env.QWEN_AUTH_PROXY_URL, 'QWEN_AUTH_PROXY_URL'),
+    qwenCliProxyUrl: parseOptionalBaseUrl(process.env.QWEN_CLI_PROXY_URL, 'QWEN_CLI_PROXY_URL') || "https://portal.qwen.ai",
+    // chat.qwen.ai 前端版本号（请求头 Version），默认对齐线上 0.3.65，支持环境变量免重构覆盖
+    qwenWebVersion: parseQwenWebVersion(process.env.QWEN_WEB_VERSION),
     // 代理配置
     proxyUrl: process.env.PROXY_URL || null,
     // CLI 账户初始化开关（OAuth 设备授权流程需要人工确认，默认关闭避免初始化失败刷屏）
@@ -165,7 +218,10 @@ const config = {
     )
 }
 
-// 暴露解析器本身以便测试空槽位的拒绝逻辑（config 对象是模块级单例，无法重复解析）。
+// 暴露解析器本身以便测试空槽位、版本与 URL 校验（config 对象是模块级单例，无法重复解析）。
 config.parseApiKeys = parseApiKeys
+config.DEFAULT_QWEN_WEB_VERSION = DEFAULT_QWEN_WEB_VERSION
+config.parseQwenWebVersion = parseQwenWebVersion
+config.parseOptionalBaseUrl = parseOptionalBaseUrl
 
 module.exports = config

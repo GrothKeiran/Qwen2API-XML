@@ -3,7 +3,6 @@ const router = express.Router()
 const config = require('../config')
 const accountManager = require('../utils/account')
 const { logger } = require('../utils/logger')
-const { JwtDecode } = require('../utils/tools')
 const { adminKeyVerify } = require('../middlewares/authorization')
 const { deleteAccount, saveAccounts } = require('../utils/setting')
 const { parseAccountLine } = require('../utils/account-parser')
@@ -188,13 +187,18 @@ const processBatchAccountItem = async (task, account) => {
   updateBatchTaskMessage(task)
 
   try {
-    const authToken = await accountManager.login(email, password, proxy)
-    if (!authToken) {
+    const loginResult = await accountManager.loginWithMeta(email, password, proxy)
+    if (!loginResult || !loginResult.ok || !loginResult.token || !loginResult.expiresAt) {
       throw new Error('登录失败')
     }
 
-    const decoded = JwtDecode(authToken)
-    const saved = await accountManager.addAccountWithToken(email, password, authToken, decoded.exp, proxy)
+    const saved = await accountManager.addAccountWithToken(
+      email,
+      password,
+      loginResult.token,
+      loginResult.expiresAt,
+      proxy
+    )
     if (!saved) {
       throw new Error('保存失败')
     }
@@ -353,15 +357,12 @@ router.post('/setAccount', adminKeyVerify, async (req, res) => {
       return res.status(409).json({ error: '账号已存在' })
     }
 
-    const authToken = await accountManager.login(email, password, normalizedProxy)
-    if (!authToken) {
+    const loginResult = await accountManager.loginWithMeta(email, password, normalizedProxy)
+    if (!loginResult || !loginResult.ok || !loginResult.token || !loginResult.expiresAt) {
       return res.status(401).json({ error: '登录失败' })
     }
-    // 解析JWT
-    const decoded = JwtDecode(authToken)
-    const expires = decoded.exp
 
-    const success = await saveAccounts(email, password, authToken, expires, normalizedProxy)
+    const success = await saveAccounts(email, password, loginResult.token, loginResult.expiresAt, normalizedProxy)
 
     if (success) {
       res.status(200).json({

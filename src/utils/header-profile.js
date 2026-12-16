@@ -8,9 +8,55 @@ const config = require('../config/index.js')
 const { getTimezoneHeader } = require('./tools')
 
 // chat.qwen.ai 前端版本（FE version）：请求头 Version 必须与线上前端一致，
-// 否则 /api/v2/chat/completions 返回 Bad_Request（2026-10-17 实测线上为 0.3.19）。
-// 前端三天内从 0.3.17 升到 0.3.19，此处过期需同步更新。
-const QWEN_WEB_VERSION = '0.3.19'
+// 否则 /api/v2/chat/completions 返回 Bad_Request（2026-12-16 实测线上为 0.3.65）。
+// 默认值统一来自 config.DEFAULT_QWEN_WEB_VERSION，支持通过 QWEN_WEB_VERSION 环境变量覆盖。
+const DEFAULT_QWEN_WEB_VERSION = config.DEFAULT_QWEN_WEB_VERSION || '0.3.65'
+
+/**
+ * 读取当前生效的 Qwen Web 前端版本号（显式配置 > 默认值 0.3.65）。
+ * @returns {string}
+ */
+function getQwenWebVersion() {
+    if (typeof config.parseQwenWebVersion === 'function') {
+        return config.parseQwenWebVersion(config.qwenWebVersion)
+    }
+    const raw = typeof config.qwenWebVersion === 'string' ? config.qwenWebVersion.trim() : ''
+    return raw || DEFAULT_QWEN_WEB_VERSION
+}
+
+function extractUrlOrigin(url) {
+    try {
+        return new URL(url).origin
+    } catch (_) {
+        return String(url || '').replace(/\/+$/, '')
+    }
+}
+
+function extractUrlHost(url) {
+    try {
+        return new URL(url).host
+    } catch (_) {
+        return String(url || '').replace(/^https?:\/\//, '').split('/')[0]
+    }
+}
+
+function computeSecFetchSite(originUrl, targetUrl) {
+    if (!originUrl || !targetUrl) return 'same-origin'
+    try {
+        const src = new URL(originUrl)
+        const dst = new URL(targetUrl)
+        if (src.origin === dst.origin) return 'same-origin'
+        const srcParts = src.hostname.toLowerCase().split('.')
+        const dstParts = dst.hostname.toLowerCase().split('.')
+        if (srcParts.length >= 2 && dstParts.length >= 2 &&
+            srcParts.slice(-2).join('.') === dstParts.slice(-2).join('.')) {
+            return 'same-site'
+        }
+        return 'cross-site'
+    } catch (_) {
+        return 'same-origin'
+    }
+}
 
 // Chrome version pool — small set to avoid identical UA across all accounts
 const CHROME_VERSIONS = ['149.0.0.0', '148.0.0.0', '147.0.0.0', '146.0.0.0']
@@ -85,7 +131,8 @@ const LEGACY_UA = LEGACY_HEADERS['user-agent']
  * Build full request headers for an upstream Qwen API call.
  * @param {Object} account - Account object (must have .fingerprint after ensureAccountFingerprint)
  * @param {Object} options - Additional header overrides or context
- * @param {string} [options.chatBaseUrl] - Base URL for referer/host/origin
+ * @param {string} [options.chatBaseUrl] - Base URL for referer/origin (and host when targetBaseUrl is omitted)
+ * @param {string} [options.targetBaseUrl] - Target API base URL when calling another origin (e.g. auth.qwen.ai)
  * @param {string} [options.token] - JWT token for cookie assembly
  * @param {string} [options.ssxmodItna] - Per-account ssxmod_itna value
  * @param {string} [options.ssxmodItna2] - Per-account ssxmod_itna2 value
@@ -96,6 +143,13 @@ const LEGACY_UA = LEGACY_HEADERS['user-agent']
  * @returns {Object} Complete headers object
  */
 function buildRequestHeaders(account, options = {}) {
+    const qwenWebVersion = getQwenWebVersion()
+    const originBaseUrl = options.chatBaseUrl ? String(options.chatBaseUrl).trim().replace(/\/+$/, '') : ''
+    const hostBaseUrl = options.targetBaseUrl ? String(options.targetBaseUrl).trim().replace(/\/+$/, '') : originBaseUrl
+    const secFetchSite = originBaseUrl && hostBaseUrl
+        ? computeSecFetchSite(originBaseUrl, hostBaseUrl)
+        : 'same-origin'
+
     // Feature flag gate: revert to legacy static headers
     if (!config.antidetectTier1Enabled) {
         const headers = {
@@ -104,24 +158,26 @@ function buildRequestHeaders(account, options = {}) {
             'accept': options.accept || 'application/json',
             'accept-encoding': 'gzip, deflate, br, zstd',
             'source': 'web',
-            'Version': QWEN_WEB_VERSION,
+            'Version': qwenWebVersion,
             'timezone': getTimezoneHeader(),
             'connection': 'keep-alive',
             'sec-fetch-dest': 'empty',
             'sec-fetch-mode': 'cors',
-            'sec-fetch-site': 'same-origin'
+            'sec-fetch-site': secFetchSite
         }
-        if (options.chatBaseUrl) {
-            headers['referer'] = `${options.chatBaseUrl}${options.refererPath || '/'}`
-            headers['host'] = options.chatBaseUrl.replace(/^https?:\/\//, '')
-            headers['origin'] = options.chatBaseUrl
+        if (originBaseUrl) {
+            headers['referer'] = `${originBaseUrl}${options.refererPath || '/'}`
+            headers['origin'] = extractUrlOrigin(originBaseUrl)
+        }
+        if (hostBaseUrl) {
+            headers['host'] = extractUrlHost(hostBaseUrl)
         }
         if (options.token) {
             const cookieParts = [`token=${options.token}`]
             if (options.ssxmodItna) cookieParts.push(`ssxmod_itna=${options.ssxmodItna}`)
             if (options.ssxmodItna2) cookieParts.push(`ssxmod_itna2=${options.ssxmodItna2}`)
             headers['cookie'] = cookieParts.join(';')
-            // FE 0.3.x 起 completions 硬校验 Bearer 鉴权（缺失则 Unauthorized），与前端 eX 拦截器一致
+            // FE 0.3.x 起 completions 硬校验 Bearer 鉴权（缺失则 Unauthorized），与前端 Nz 拦截器一致
             headers['Authorization'] = `Bearer ${options.token}`
         }
         if (options.extra) Object.assign(headers, options.extra)
@@ -151,18 +207,20 @@ function buildRequestHeaders(account, options = {}) {
         'accept': options.accept || 'application/json',
         'accept-encoding': 'gzip, deflate, br, zstd',
         'source': 'web',
-        'Version': QWEN_WEB_VERSION,
+        'Version': qwenWebVersion,
         'timezone': timezone,
         'connection': 'keep-alive',
         'sec-fetch-dest': 'empty',
         'sec-fetch-mode': 'cors',
-        'sec-fetch-site': 'same-origin'
+        'sec-fetch-site': secFetchSite
     }
 
-    if (options.chatBaseUrl) {
-        headers['referer'] = `${options.chatBaseUrl}${options.refererPath || '/'}`
-        headers['host'] = options.chatBaseUrl.replace(/^https?:\/\//, '')
-        headers['origin'] = options.chatBaseUrl
+    if (originBaseUrl) {
+        headers['referer'] = `${originBaseUrl}${options.refererPath || '/'}`
+        headers['origin'] = extractUrlOrigin(originBaseUrl)
+    }
+    if (hostBaseUrl) {
+        headers['host'] = extractUrlHost(hostBaseUrl)
     }
 
     if (options.token) {
@@ -170,7 +228,7 @@ function buildRequestHeaders(account, options = {}) {
         if (options.ssxmodItna) cookieParts.push(`ssxmod_itna=${options.ssxmodItna}`)
         if (options.ssxmodItna2) cookieParts.push(`ssxmod_itna2=${options.ssxmodItna2}`)
         headers['cookie'] = cookieParts.join(';')
-        // FE 0.3.x 起 completions 硬校验 Bearer 鉴权（缺失则 Unauthorized），与前端 eX 拦截器一致
+        // FE 0.3.x 起 completions 硬校验 Bearer 鉴权（缺失则 Unauthorized），与前端 Nz 拦截器一致
         headers['Authorization'] = `Bearer ${options.token}`
     }
 
@@ -185,6 +243,9 @@ module.exports = {
     buildSecChUa,
     platformToSecChUa,
     pickChromeVersion,
+    getQwenWebVersion,
+    extractUrlOrigin,
+    DEFAULT_QWEN_WEB_VERSION,
     LEGACY_HEADERS,
     LEGACY_UA
 }

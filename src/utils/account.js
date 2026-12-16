@@ -112,6 +112,9 @@ class Account {
         // 配置信息
         this.defaultHeaders = config.defaultHeaders || {}
 
+        // 认证状态变更监听器（用于解耦通知 models-map 等缓存模块，避免循环依赖）
+        this._authStateListeners = new Set()
+
         // cli请求次数定时刷新器
         this.cliRequestNumberInterval = null
         this.cliDailyResetInterval = null
@@ -145,6 +148,44 @@ class Account {
             this.initError = error
             logger.error('账户管理器初始化失败', 'ACCOUNT', '', error)
         }
+    }
+
+    /**
+     * 注册认证状态变更监听（账户新增、令牌更新、最后一个可用账户被移除时触发）
+     * @param {Function} listener
+     * @returns {Function} 取消注册函数
+     */
+    onAuthStateChange(listener) {
+        if (typeof listener !== 'function') return () => {}
+        this._authStateListeners.add(listener)
+        return () => {
+            this._authStateListeners.delete(listener)
+        }
+    }
+
+    /**
+     * 通知所有认证状态变更监听器
+     * @private
+     */
+    _notifyAuthStateChange() {
+        for (const listener of this._authStateListeners) {
+            try {
+                listener()
+            } catch (error) {
+                logger.warn(`认证状态监听器执行异常: ${error.message}`, 'ACCOUNT')
+            }
+        }
+    }
+
+    /**
+     * 无副作用判断当前是否存在至少一个可用的已认证账户（不推进轮询状态）
+     * @returns {boolean}
+     */
+    hasAvailableAccount() {
+        if (!this.isInitialized || !Array.isArray(this.accountTokens) || this.accountTokens.length === 0) {
+            return false
+        }
+        return this.accountRotator.hasAvailableAccount()
     }
 
     /**
@@ -188,6 +229,7 @@ class Account {
 
             // 更新账户轮询器
             this.accountRotator.setAccounts(this.accountTokens)
+            this._notifyAuthStateChange()
 
             // 初始化 CLI 账户（后台执行，不阻塞 chat-flow init）
             // 为所有账户启动 CLI 初始化，确保没有 CLI 额度的账号被正确标记为 unsupported
@@ -229,13 +271,10 @@ class Account {
     async _loginEnvironmentAccounts() {
         const loginPromises = this.accountTokens.map(async (account) => {
             if (!account.token && account.email && account.password) {
-                const token = await this.tokenManager.login(account.email, account.password, account)
-                if (token) {
-                    const decoded = this.tokenManager.validateToken(token)
-                    if (decoded) {
-                        account.token = token
-                        account.expires = decoded.exp
-                    }
+                const loginResult = await this.tokenManager.loginWithMeta(account.email, account.password, account)
+                if (loginResult.ok && loginResult.token && loginResult.expiresAt) {
+                    account.token = loginResult.token
+                    account.expires = loginResult.expiresAt
                 }
             }
             return account
@@ -443,19 +482,16 @@ class Account {
         const validAccounts = []
 
         for (const account of this.accountTokens) {
-            if (account.token && this.tokenManager.validateToken(account.token)) {
+            if (account.token && this.tokenManager.validateToken(account.token, account.expires)) {
                 validAccounts.push(account)
             } else if (account.email && account.password) {
                 // 尝试重新登录
                 logger.info(`令牌无效，尝试重新登录: ${account.email}`, 'TOKEN', '🔄')
-                const newToken = await this.tokenManager.login(account.email, account.password, account)
-                if (newToken) {
-                    const decoded = this.tokenManager.validateToken(newToken)
-                    if (decoded) {
-                        account.token = newToken
-                        account.expires = decoded.exp
-                        validAccounts.push(account)
-                    }
+                const loginResult = await this.tokenManager.loginWithMeta(account.email, account.password, account)
+                if (loginResult.ok && loginResult.token && loginResult.expiresAt) {
+                    account.token = loginResult.token
+                    account.expires = loginResult.expiresAt
+                    validAccounts.push(account)
                 }
             }
         }
@@ -471,7 +507,7 @@ class Account {
      */
     getAccountsNeedingRefresh(thresholdHours = 24) {
         return this.accountTokens.filter(account =>
-            this.tokenManager.isTokenExpiringSoon(account.token, thresholdHours)
+            this.tokenManager.isTokenExpiringSoon(account.token, thresholdHours, account.expires)
         )
     }
 
@@ -543,6 +579,9 @@ class Account {
 
         // 更新轮询器
         this.accountRotator.setAccounts(this.accountTokens)
+        if (successCount > 0) {
+            this._notifyAuthStateChange()
+        }
 
         logger.success(`令牌刷新完成: 成功 ${successCount} 个，失败 ${failedCount} 个`, 'TOKEN')
         return successCount
@@ -658,6 +697,7 @@ class Account {
 
             // 重置失败计数
             this.accountRotator.resetFailures(email)
+            this._notifyAuthStateChange()
 
             return true
         }
@@ -715,14 +755,32 @@ class Account {
     }
 
     /**
-     * 用户登录（委托给 TokenManager）
+     * 结构化用户登录（返回 { ok, token, expiresAt, code }，保留 v2 expires_at）
+     * @param {string} email - 邮箱
+     * @param {string} password - 密码
+     * @param {string|null} [proxy] - 代理地址
+     * @returns {Promise<{ ok: boolean, token: string|null, expiresAt: number|null, code: string|null }>}
+     */
+    async loginWithMeta(email, password, proxy) {
+        const existing = this.accountTokens.find(acc => acc.email === email)
+        const accountLike = {
+            ...(existing || {}),
+            email,
+            proxy: proxy !== undefined ? proxy : (existing?.proxy ?? null)
+        }
+        ensureAccountFingerprint(accountLike)
+        return await this.tokenManager.loginWithMeta(email, password, accountLike)
+    }
+
+    /**
+     * 用户登录（委托给 TokenManager，保持原有 string|null 返回契约）
      * @param {string} email - 邮箱
      * @param {string} password - 密码
      * @returns {Promise<string|null>} 令牌或null
      */
     async login(email, password, proxy) {
-        const accountLike = proxy ? { proxy } : undefined
-        return await this.tokenManager.login(email, password, accountLike)
+        const result = await this.loginWithMeta(email, password, proxy)
+        return result.ok ? result.token : null
     }
 
     /**
@@ -836,25 +894,25 @@ class Account {
                 return false
             }
 
-            // 尝试登录获取令牌
-            const token = await this.tokenManager.login(email, password, proxy ? { proxy } : undefined)
-            if (!token) {
-                logger.error(`账户 ${email} 登录失败，无法添加`, 'ACCOUNT')
-                return false
+            // 尝试登录获取令牌（附带 email 与稳定指纹，确保 v2 auths/signin 请求头一致且保留已验证的 expiresAt）
+            const loginAccount = {
+                email,
+                proxy: (typeof proxy === 'string' && proxy.trim()) ? proxy.trim() : null
             }
-
-            const decoded = this.tokenManager.validateToken(token)
-            if (!decoded) {
-                logger.error(`账户 ${email} 令牌无效，无法添加`, 'ACCOUNT')
+            ensureAccountFingerprint(loginAccount)
+            const loginResult = await this.tokenManager.loginWithMeta(email, password, loginAccount)
+            if (!loginResult.ok || !loginResult.token || !loginResult.expiresAt) {
+                logger.error(`账户 ${email} 登录失败或令牌无效，无法添加`, 'ACCOUNT')
                 return false
             }
 
             const newAccount = {
                 email,
                 password,
-                token,
-                expires: decoded.exp,
-                proxy: (typeof proxy === 'string' && proxy.trim()) ? proxy.trim() : null,
+                token: loginResult.token,
+                expires: loginResult.expiresAt,
+                proxy: loginAccount.proxy,
+                fingerprint: loginAccount.fingerprint,
                 stats: createDefaultStats()
             }
 
@@ -873,6 +931,7 @@ class Account {
 
             // 更新轮询器
             this.accountRotator.setAccounts(this.accountTokens)
+            this._notifyAuthStateChange()
 
             // 后台初始化 CLI
             this._initializeCliAccount(newAccount).catch(err => {
@@ -913,6 +972,7 @@ class Account {
                 proxy: (typeof proxy === 'string' && proxy.trim()) ? proxy.trim() : null,
                 stats: createDefaultStats()
             }
+            ensureAccountFingerprint(newAccount)
 
             // 添加到内存
             this.accountTokens.push(newAccount)
@@ -929,6 +989,7 @@ class Account {
 
             // 更新轮询器
             this.accountRotator.setAccounts(this.accountTokens)
+            this._notifyAuthStateChange()
 
             // 后台初始化 CLI
             this._initializeCliAccount(newAccount).catch(err => {
@@ -1009,11 +1070,16 @@ class Account {
                 return false
             }
 
+            const hadAvailable = this.hasAvailableAccount()
+
             // 从内存中移除
             this.accountTokens.splice(index, 1)
 
             // 更新轮询器
             this.accountRotator.setAccounts(this.accountTokens)
+            if (hadAvailable !== this.hasAvailableAccount()) {
+                this._notifyAuthStateChange()
+            }
 
             logger.success(`成功移除账户: ${email}`, 'ACCOUNT')
             return true
@@ -1031,8 +1097,12 @@ class Account {
     deleteAccount(email) {
         const index = this.accountTokens.findIndex(t => t.email === email)
         if (index !== -1) {
+            const hadAvailable = this.hasAvailableAccount()
             this.accountTokens.splice(index, 1)
             this.accountRotator.setAccounts(this.accountTokens)
+            if (hadAvailable !== this.hasAvailableAccount()) {
+                this._notifyAuthStateChange()
+            }
             return true
         }
         return false

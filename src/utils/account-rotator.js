@@ -41,6 +41,14 @@ class AccountRotator {
   }
 
   /**
+   * 无副作用检查是否存在至少一个可用账户（不推进轮询游标、不记录使用时间、不输出错误日志）
+   * @returns {boolean}
+   */
+  hasAvailableAccount() {
+    return this.accounts.some(account => this._isAccountAvailable(account))
+  }
+
+  /**
    * 获取下一个可用的账户对象
    * @param {string[]} excludedEmails - Accounts already attempted in this request
    * @returns {Object|null} 账户对象或 null

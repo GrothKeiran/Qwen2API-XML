@@ -2,7 +2,7 @@ const axios = require('axios')
 const { logger } = require('../utils/logger.js')
 const { setResponseHeaders } = require('./chat.js')
 const accountManager = require('../utils/account.js')
-const { sleep } = require('../utils/tools.js')
+const { sleep, generateUUID } = require('../utils/tools.js')
 const { generateChatID } = require('../utils/request.js')
 const { uploadFileToQwenOss } = require('../utils/upload.js')
 const { parserModel } = require('../utils/chat-helpers.js')
@@ -1201,7 +1201,7 @@ const resolveImageResultContentUrl = async (responseData, chatID, token) => {
  * @param {string} chatID - 会话 ID
  * @returns {Promise<string>} 视频链接
  */
-const resolveVideoResultContentUrl = async (responseStream, token, chatID) => {
+const resolveVideoResultContentUrl = async (responseStream, token, chatID, pollOptions = {}) => {
     const { upstreamError, contentUrl: upstreamContentUrl, videoTaskCandidates, responseIDs, rawPreview } = await readVideoUpstreamResult(responseStream)
     if (upstreamError) {
         throw upstreamError
@@ -1253,19 +1253,26 @@ const resolveVideoResultContentUrl = async (responseStream, token, chatID) => {
 
     logger.info(`视频任务候选ID: ${JSON.stringify(resolvedTaskCandidates)}`, 'CHAT')
 
-    const maxAttempts = 60
-    const delay = 20 * 1000
+    const maxAttempts = Number.isInteger(pollOptions.maxAttempts) && pollOptions.maxAttempts > 0
+        ? pollOptions.maxAttempts
+        : 60
+    const delay = Number.isFinite(pollOptions.pollDelayMs) && pollOptions.pollDelayMs >= 0
+        ? pollOptions.pollDelayMs
+        : 20 * 1000
 
     for (const taskCandidate of resolvedTaskCandidates) {
         logger.info(`开始轮询视频任务ID: ${taskCandidate}`, 'CHAT')
+        const pollState = { preferLegacy: false }
 
         for (let i = 0; i < maxAttempts; i++) {
-            const content = await getVideoTaskStatus(taskCandidate, token)
+            const content = await getVideoTaskStatus(taskCandidate, token, pollState)
             if (content) {
                 return content
             }
 
-            await sleep(delay)
+            if (i < maxAttempts - 1 && delay > 0) {
+                await sleep(delay)
+            }
         }
     }
 
@@ -1782,38 +1789,128 @@ const handleOpenAIVideoGeneration = async (req, res) => {
 }
 
 
-const getVideoTaskStatus = async (videoTaskID, token) => {
+const isLegacyTaskStatusFallback = (status) => status === 404 || status === 405
+
+/**
+ * 规范化视频任务状态响应，兼容 v2 ({ success: true, data: { task_status | status, ... } })
+ * 与旧版 v1 ({ task_status, content, ... })。
+ * @param {*} body
+ * @returns {{ status: string|null, contentUrl: string|null, failed: boolean, errorMessage: string|null }}
+ */
+const normalizeTaskStatusResponse = (body) => {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return { status: null, contentUrl: null, failed: false, errorMessage: null }
+    }
+
+    if (body.success === false) {
+        const errObj = (body.data && typeof body.data === 'object' && !Array.isArray(body.data))
+            ? body.data
+            : body
+        return {
+            status: 'failed',
+            contentUrl: null,
+            failed: true,
+            errorMessage: String(errObj.details || errObj.message || errObj.code || '视频生成任务失败')
+        }
+    }
+
+    const payload = (body.data && typeof body.data === 'object' && !Array.isArray(body.data))
+        ? body.data
+        : body
+
+    const rawStatus = payload.task_status ?? payload.status ?? ''
+    const status = String(rawStatus).trim().toLowerCase()
+
+    if (status === 'success' || status === 'completed' || status === 'done') {
+        return {
+            status,
+            contentUrl: extractResourceUrlFromPayload(payload),
+            failed: false,
+            errorMessage: null
+        }
+    }
+
+    if (status === 'failed' || status === 'error' || status === 'canceled' || status === 'cancelled') {
+        return {
+            status,
+            contentUrl: null,
+            failed: true,
+            errorMessage: String(payload.error_msg || payload.details || payload.message || `视频生成失败 (${status})`)
+        }
+    }
+
+    return {
+        status: status || null,
+        contentUrl: null,
+        failed: false,
+        errorMessage: null
+    }
+}
+
+const getVideoTaskStatus = async (videoTaskID, token, pollState = null) => {
     try {
         const chatBaseUrl = getChatBaseUrl()
         const account = accountManager.getAccountByToken(token)
-        // Antidetect: per-account fingerprint headers replace static block
         const ssxmod = getSsxmodForAccount(account)
-        const headers = buildRequestHeaders(account, {
-            chatBaseUrl,
-            token,
-            ssxmodItna: ssxmod.ssxmod_itna,
-            ssxmodItna2: ssxmod.ssxmod_itna2,
-            extra: {
-                'Authorization': `Bearer ${token}`
+
+        const buildTaskStatusConfig = () => {
+            const headers = buildRequestHeaders(account, {
+                chatBaseUrl,
+                token,
+                ssxmodItna: ssxmod.ssxmod_itna,
+                ssxmodItna2: ssxmod.ssxmod_itna2,
+                accept: 'application/json',
+                extra: {
+                    'x-request-id': generateUUID()
+                }
+            })
+            const cfg = { headers }
+            applyProxyToAxiosConfig(cfg, account)
+            return cfg
+        }
+
+        const v2Url = `${chatBaseUrl}/api/v2/task/status/${videoTaskID}`
+        const v1Url = `${chatBaseUrl}/api/v1/tasks/status/${videoTaskID}`
+
+        let response_data
+        if (pollState && pollState.preferLegacy) {
+            response_data = await axios.get(v1Url, buildTaskStatusConfig())
+        } else {
+            try {
+                response_data = await axios.get(v2Url, buildTaskStatusConfig())
+            } catch (primaryError) {
+                if (isLegacyTaskStatusFallback(primaryError?.response?.status)) {
+                    if (pollState) pollState.preferLegacy = true
+                    logger.warn(
+                        `视频任务状态 v2 接口返回 ${primaryError.response.status}，回退至兼容接口 /api/v1/tasks/status/`,
+                        'CHAT'
+                    )
+                    response_data = await axios.get(v1Url, buildTaskStatusConfig())
+                } else {
+                    throw primaryError
+                }
             }
-        })
-
-        const requestConfig = {
-            headers
         }
 
-        applyProxyToAxiosConfig(requestConfig, account);
-
-        const response_data = await axios.get(`${chatBaseUrl}/api/v1/tasks/status/${videoTaskID}`, requestConfig)
-
-        if (response_data.data?.task_status == "success") {
-            const contentUrl = extractResourceUrlFromPayload(response_data.data)
-            logger.info('获取视频任务状态成功', 'CHAT', contentUrl || response_data.data?.content)
-            return contentUrl
+        const normalized = normalizeTaskStatusResponse(response_data.data)
+        if (normalized.failed) {
+            logger.error(`视频任务 ${videoTaskID} 执行失败: ${normalized.errorMessage}`, 'CHAT')
+            throw {
+                status: 502,
+                error: normalized.errorMessage,
+                taskFailed: true
+            }
         }
-        logger.info(`获取视频任务 ${videoTaskID} 状态: ${response_data.data?.task_status}`, 'CHAT')
+        if (normalized.contentUrl) {
+            logger.info('获取视频任务状态成功', 'CHAT', normalized.contentUrl)
+            return normalized.contentUrl
+        }
+        logger.info(`获取视频任务 ${videoTaskID} 状态: ${normalized.status || 'unknown'}`, 'CHAT')
         return null
     } catch (error) {
+        if (error && error.taskFailed) {
+            throw error
+        }
         logger.error(`查询视频任务状态失败 (${videoTaskID})`, 'CHAT', '', buildAxiosErrorLog(error))
         return null
     }
@@ -1825,5 +1922,8 @@ module.exports = {
     handleOpenAIImagesEdit,
     handleOpenAIVideoGeneration,
     // 暴露内部辅助以便测试
-    parseUpstreamImageError
+    parseUpstreamImageError,
+    normalizeTaskStatusResponse,
+    getVideoTaskStatus,
+    resolveVideoResultContentUrl
 }

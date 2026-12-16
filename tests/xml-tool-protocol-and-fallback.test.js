@@ -17,6 +17,19 @@ const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 
 const config = require('../src/config/index.js');
+// Keep this test file strictly offline (matches all other offline suites in tests/):
+// chat-helpers.js destructures getLatestModels at require time, so stub models-map first.
+const modelsMapPath = require.resolve('../src/models/models-map.js');
+require.cache[modelsMapPath] = {
+  id: modelsMapPath,
+  filename: modelsMapPath,
+  loaded: true,
+  exports: {
+    getLatestModels: async () => { throw new Error('offline test: no model fetch'); },
+    getDefaultModelByChatType: async () => null,
+    invalidateModelsCache: () => {}
+  }
+};
 const {
   buildToolSystemPrompt,
   foldToolMessages,

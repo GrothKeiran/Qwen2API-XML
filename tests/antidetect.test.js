@@ -10,6 +10,7 @@ const {
   buildRequestHeaders,
   buildUserAgent,
   platformToSecChUa,
+  DEFAULT_QWEN_WEB_VERSION,
   LEGACY_HEADERS,
   LEGACY_UA
 } = require('../src/utils/header-profile.js')
@@ -161,6 +162,7 @@ describe('AC7 - ANTIDETECT_TIER1_ENABLED=false fallback', () => {
       assert.strictEqual(h['user-agent'], LEGACY_UA)
       assert.strictEqual(h['sec-ch-ua-platform'], LEGACY_HEADERS['sec-ch-ua-platform'])
       assert.strictEqual(h['sec-ch-ua'], LEGACY_HEADERS['sec-ch-ua'])
+      assert.strictEqual(h['Version'], DEFAULT_QWEN_WEB_VERSION)
     } finally {
       config.antidetectTier1Enabled = original
     }
