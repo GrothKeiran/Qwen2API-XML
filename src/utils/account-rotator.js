@@ -41,6 +41,22 @@ class AccountRotator {
   }
 
   /**
+   * 单条同步已存在账户的引用（仅更新匹配邮箱的既有条目，不新增、不重建列表、
+   * 不重置 lastUsedTimes / failureCounts / quotaCooldownUntil / currentIndex）。
+   * @param {Object} account
+   * @returns {boolean} 是否命中并更新
+   */
+  updateAccount(account) {
+    if (!account || !account.email) return false
+    const idx = this.accounts.findIndex(acc => acc && acc.email === account.email)
+    if (idx === -1) return false
+    if (this.accounts[idx] !== account) {
+      this.accounts[idx] = account
+    }
+    return true
+  }
+
+  /**
    * 无副作用检查是否存在至少一个可用账户（不推进轮询游标、不记录使用时间、不输出错误日志）
    * @returns {boolean}
    */

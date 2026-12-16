@@ -610,8 +610,8 @@ router.post('/refreshAllAccounts', adminKeyVerify, async (req, res) => {
  */
 router.post('/forceRefreshAllAccounts', adminKeyVerify, async (req, res) => {
   try {
-    // 强制刷新所有账号（设置阈值为很大的值，确保所有账号都会被刷新）
-    const refreshedCount = await accountManager.autoRefreshTokens(8760) // 365天
+    // 强制刷新所有账号（显式 force: true，绕过短 TTL 自适应阈值过滤）
+    const refreshedCount = await accountManager.autoRefreshTokens(24, { force: true })
 
     res.json({
       message: '强制刷新完成',

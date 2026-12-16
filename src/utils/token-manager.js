@@ -108,13 +108,19 @@ function buildLoginHeaders(email, account) {
  * 负责令牌的获取、验证、刷新等操作
  */
 class TokenManager {
-    constructor() {
+    constructor(options = {}) {
         // Legacy default kept for backward compatibility
         this.defaultHeaders = {
             'User-Agent': LEGACY_UA
         }
+        // 可注入时钟，便于离线测试精确控制短 TTL 与过期边界
+        this._nowMs = typeof options.nowMs === 'function' ? options.nowMs : () => Date.now()
         // 按账号邮箱合并并发刷新请求，避免短 TTL 或并发触发重复登录
         this._inFlightRefreshes = new Map()
+    }
+
+    _nowSeconds() {
+        return Math.floor(this._nowMs() / 1000)
     }
 
     /**
@@ -160,36 +166,49 @@ class TokenManager {
                 const resolvedExpiresAt = this.resolveTokenExpiry(normalized.token, normalized.expiresAt)
                 if (!resolvedExpiresAt) {
                     logger.error(`${email} 登录失败 (INVALID_TOKEN_EXPIRY)`, 'AUTH')
-                    return { ok: false, token: null, expiresAt: null, code: 'INVALID_TOKEN_EXPIRY' }
+                    return { ok: false, token: null, expiresAt: null, issuedAt: null, code: 'INVALID_TOKEN_EXPIRY' }
                 }
+                const issuedAt = this._extractIssuedAt(normalized.token) ?? this._nowSeconds()
                 // 不记录令牌本身：日志可能落盘或被采集，令牌可直接冒充该账户
                 logger.success(`${email} 登录成功`, 'AUTH')
-                return { ok: true, token: normalized.token, expiresAt: resolvedExpiresAt, code: null }
+                return { ok: true, token: normalized.token, expiresAt: resolvedExpiresAt, issuedAt, code: null }
             }
 
             logger.error(`${email} 登录失败 (${normalized.code})`, 'AUTH')
-            return { ok: false, token: null, expiresAt: null, code: normalized.code }
+            return { ok: false, token: null, expiresAt: null, issuedAt: null, code: normalized.code }
         } catch (error) {
             if (error.response) {
                 const status = error.response.status
                 if (status >= 300 && status < 400) {
                     logger.error(`${email} 登录失败 (REDIRECT_${status})`, 'AUTH')
-                    return { ok: false, token: null, expiresAt: null, code: `REDIRECT_${status}` }
+                    return { ok: false, token: null, expiresAt: null, issuedAt: null, code: `REDIRECT_${status}` }
                 }
                 const parsed = normalizeSigninResponse(error.response.data)
                 const codeSuffix = parsed.code && parsed.code !== 'INVALID_RESPONSE' && parsed.code !== 'MISSING_TOKEN'
                     ? `, ${parsed.code}`
                     : ''
                 logger.error(`${email} 登录失败 (${status}${codeSuffix})`, 'AUTH')
-                return { ok: false, token: null, expiresAt: null, code: parsed.code || `HTTP_${status}` }
+                return { ok: false, token: null, expiresAt: null, issuedAt: null, code: parsed.code || `HTTP_${status}` }
             } else if (error.request) {
                 logger.error(`${email} 登录失败: 网络请求超时或无响应`, 'AUTH')
-                return { ok: false, token: null, expiresAt: null, code: 'NETWORK_ERROR' }
+                return { ok: false, token: null, expiresAt: null, issuedAt: null, code: 'NETWORK_ERROR' }
             } else {
                 logger.error(`${email} 登录失败: ${error.code || 'REQUEST_ERROR'}`, 'AUTH')
-                return { ok: false, token: null, expiresAt: null, code: error.code || 'REQUEST_ERROR' }
+                return { ok: false, token: null, expiresAt: null, issuedAt: null, code: error.code || 'REQUEST_ERROR' }
             }
         }
+    }
+
+    _extractIssuedAt(token) {
+        try {
+            const decoded = JwtDecode(token)
+            if (decoded && typeof decoded.iat === 'number' && Number.isFinite(decoded.iat)) {
+                return Math.floor(decoded.iat)
+            }
+        } catch (_) {
+            // 非 JWT 不透明令牌无 iat
+        }
+        return null
     }
 
     /**
@@ -206,7 +225,8 @@ class TokenManager {
 
     /**
      * 解析并校验令牌有效截止时间（Unix 秒）。
-     * 同时兼容上游 v2 返回的 expires_at 与 JWT 内置 exp；两者均有效时取较早者；
+     * 同时兼容上游 v2 返回的 expires_at 与 JWT 内置 exp；两者均存在时取较早者；
+     * 明确提供了已过期的截止时间时立刻判为失效（绝不回退到更晚的 JWT exp 延长有效期）；
      * 无法确定有效未来截止时间时返回 null，绝不虚构过期时间。
      * @param {string} token
      * @param {number|null} [reportedExpiresAt]
@@ -214,7 +234,19 @@ class TokenManager {
      */
     resolveTokenExpiry(token, reportedExpiresAt = null) {
         if (!token || typeof token !== 'string') return null
-        const now = Math.floor(Date.now() / 1000)
+        const now = this._nowSeconds()
+
+        const hasReported = reportedExpiresAt !== undefined && reportedExpiresAt !== null
+        let reportedExp = null
+        if (hasReported) {
+            if (typeof reportedExpiresAt !== 'number' || !Number.isFinite(reportedExpiresAt)) {
+                return null
+            }
+            reportedExp = Math.floor(reportedExpiresAt)
+            if (reportedExp <= now) {
+                return null // 上游明确返回的截止时间已过期，不得回退 JWT exp 延长
+            }
+        }
 
         let jwtExp = null
         try {
@@ -226,20 +258,14 @@ class TokenManager {
                 jwtExp = Math.floor(decoded.exp)
             }
         } catch (_) {
-            // 非 JWT 不透明令牌：仅在 reportedExpiresAt 有效且位于未来时接受
+            // 非 JWT 不透明令牌：仅在 reportedExp 有效且位于未来时接受
         }
 
-        const validReported = typeof reportedExpiresAt === 'number' &&
-            Number.isFinite(reportedExpiresAt) &&
-            reportedExpiresAt > now
-            ? Math.floor(reportedExpiresAt)
-            : null
-
-        if (jwtExp !== null && validReported !== null) {
-            return Math.min(jwtExp, validReported)
+        if (jwtExp !== null && reportedExp !== null) {
+            return Math.min(jwtExp, reportedExp)
         }
-        if (validReported !== null) {
-            return validReported
+        if (reportedExp !== null) {
+            return reportedExp
         }
         if (jwtExp !== null) {
             return jwtExp
@@ -248,7 +274,9 @@ class TokenManager {
     }
 
     /**
-     * 验证令牌是否有效
+     * 验证令牌是否有效。
+     * 严格区分「未提供外部截止时间」与「已提供但已过期」：
+     * 若外部持久化 expires 已过期，即便 JWT exp 仍在未来也必须判为失效，绝不自动续命。
      * @param {string} token - 令牌
      * @param {number|null} [fallbackExpires] - 已验证的外部过期时间戳（Unix 秒，如 v2 expires_at）
      * @returns {Object|null} 解码后的令牌信息或null
@@ -256,7 +284,19 @@ class TokenManager {
     validateToken(token, fallbackExpires = null) {
         try {
             if (!token) return null
-            const now = Math.floor(Date.now() / 1000)
+            const now = this._nowSeconds()
+
+            const hasExplicitFallback = fallbackExpires !== undefined && fallbackExpires !== null
+            let explicitExp = null
+            if (hasExplicitFallback) {
+                if (typeof fallbackExpires !== 'number' || !Number.isFinite(fallbackExpires)) {
+                    return null
+                }
+                explicitExp = Math.floor(fallbackExpires)
+                if (explicitExp <= now) {
+                    return null // 明确的截止时间已过期，不允许回退到更晚的 JWT exp
+                }
+            }
 
             let decoded = null
             try {
@@ -265,24 +305,18 @@ class TokenManager {
                 decoded = null
             }
 
-            const validFallback = typeof fallbackExpires === 'number' &&
-                Number.isFinite(fallbackExpires) &&
-                fallbackExpires > now
-                ? Math.floor(fallbackExpires)
-                : null
-
             if (decoded && typeof decoded.exp === 'number' && Number.isFinite(decoded.exp)) {
                 if (decoded.exp <= now) {
-                    return null // 令牌已过期
+                    return null // JWT 已过期
                 }
-                const effectiveExp = validFallback !== null
-                    ? Math.min(Math.floor(decoded.exp), validFallback)
+                const effectiveExp = explicitExp !== null
+                    ? Math.min(Math.floor(decoded.exp), explicitExp)
                     : Math.floor(decoded.exp)
                 return effectiveExp === decoded.exp ? decoded : { ...decoded, exp: effectiveExp }
             }
 
-            if (validFallback !== null) {
-                return { exp: validFallback }
+            if (explicitExp !== null) {
+                return { exp: explicitExp }
             }
 
             return null
@@ -294,29 +328,66 @@ class TokenManager {
 
     /**
      * 检查令牌是否即将过期。
-     * 对带 iat 的短期令牌（如 15 分钟 / 1 小时 TTL）按总有效期的 25% 上限（最低 60 秒）自适应缩放阈值，
-     * 防止在固定 24 小时阈值下刚刷新就被再次判为“即将过期”而形成刷新循环；
-     * 对无 iat 的长期 JWT 完全保留原有阈值语义。
+     * 当存在有效签发时间（JWT iat 或内存记录的 issuedAt）时，按总有效期的 25% 上限（最低 60 秒）自适应缩放阈值，
+     * 防止短期令牌（如 15 分钟 TTL）在固定 24 小时阈值下形成每分钟重复刷新循环；
+     * 对无签发时间的长期 JWT 保留原有 thresholdHours 语义。
      * @param {string} token - 令牌
      * @param {number} thresholdHours - 过期阈值（小时）
      * @param {number|null} [fallbackExpires] - 已验证的外部过期时间戳（Unix 秒）
+     * @param {number|null} [issuedAt] - 内存记录的令牌签发时间（Unix 秒，用于缺少 iat 的短 TTL 令牌）
      * @returns {boolean} 是否即将过期
      */
-    isTokenExpiringSoon(token, thresholdHours = 6, fallbackExpires = null) {
+    isTokenExpiringSoon(token, thresholdHours = 6, fallbackExpires = null, issuedAt = null) {
         const decoded = this.validateToken(token, fallbackExpires)
         if (!decoded) return true // 无效令牌视为即将过期
 
-        const now = Math.floor(Date.now() / 1000)
+        const now = this._nowSeconds()
         const requestedThreshold = Math.max(0, Number(thresholdHours) || 0) * 60 * 60
         let effectiveThreshold = requestedThreshold
 
-        if (typeof decoded.iat === 'number' && Number.isFinite(decoded.iat) && decoded.exp > decoded.iat) {
-            const totalLifetime = decoded.exp - decoded.iat
+        const effectiveIat = (typeof decoded.iat === 'number' && Number.isFinite(decoded.iat))
+            ? Math.floor(decoded.iat)
+            : (typeof issuedAt === 'number' && Number.isFinite(issuedAt) ? Math.floor(issuedAt) : null)
+
+        if (effectiveIat !== null && decoded.exp > effectiveIat) {
+            const totalLifetime = decoded.exp - effectiveIat
             const adaptiveCap = Math.max(60, Math.floor(totalLifetime * 0.25))
             effectiveThreshold = Math.min(requestedThreshold, adaptiveCap)
         }
 
         return decoded.exp - now < effectiveThreshold
+    }
+
+    /**
+     * 获取令牌剩余有效时间（秒）
+     * @param {string} token - 令牌
+     * @param {number|null} [fallbackExpires] - 已验证的外部过期时间戳（Unix 秒）
+     * @returns {number} 剩余秒数，-1表示无效令牌
+     */
+    getTokenRemainingSeconds(token, fallbackExpires = null) {
+        const decoded = this.validateToken(token, fallbackExpires)
+        if (!decoded) return -1
+
+        const now = this._nowSeconds()
+        return Math.max(0, decoded.exp - now)
+    }
+
+    /**
+     * 格式化剩余有效期（>=1小时显示小时，<1小时显示分钟，<1分钟显示秒）
+     * @param {string} token
+     * @param {number|null} [fallbackExpires]
+     * @returns {string}
+     */
+    formatTokenRemainingTime(token, fallbackExpires = null) {
+        const remainingSeconds = this.getTokenRemainingSeconds(token, fallbackExpires)
+        if (remainingSeconds < 0) return '无效'
+        if (remainingSeconds >= 3600) {
+            return `${Math.round(remainingSeconds / 3600)}小时`
+        }
+        if (remainingSeconds >= 60) {
+            return `${Math.round(remainingSeconds / 60)}分钟`
+        }
+        return `${remainingSeconds}秒`
     }
 
     /**
@@ -326,11 +397,9 @@ class TokenManager {
      * @returns {number} 剩余小时数，-1表示无效令牌
      */
     getTokenRemainingHours(token, fallbackExpires = null) {
-        const decoded = this.validateToken(token, fallbackExpires)
-        if (!decoded) return -1
+        const remainingSeconds = this.getTokenRemainingSeconds(token, fallbackExpires)
+        if (remainingSeconds < 0) return -1
 
-        const now = Math.floor(Date.now() / 1000)
-        const remainingSeconds = decoded.exp - now
         return Math.max(0, Math.round(remainingSeconds / 3600))
     }
 
@@ -356,11 +425,12 @@ class TokenManager {
                 const updatedAccount = {
                     ...account,
                     token: loginResult.token,
-                    expires: loginResult.expiresAt
+                    expires: loginResult.expiresAt,
+                    _tokenIssuedAt: loginResult.issuedAt
                 }
 
-                const remainingHours = this.getTokenRemainingHours(loginResult.token, loginResult.expiresAt)
-                logger.success(`令牌刷新成功: ${account.email} (有效期: ${remainingHours}小时)`, 'TOKEN')
+                const remainingLabel = this.formatTokenRemainingTime(loginResult.token, loginResult.expiresAt)
+                logger.success(`令牌刷新成功: ${account.email} (有效期: ${remainingLabel})`, 'TOKEN')
 
                 return updatedAccount
             } catch (error) {
@@ -388,7 +458,7 @@ class TokenManager {
      */
     async batchRefreshTokens(accounts, thresholdHours = 24, onEachRefresh = null) {
         const needsRefresh = accounts.filter(account =>
-            this.isTokenExpiringSoon(account.token, thresholdHours, account.expires)
+            this.isTokenExpiringSoon(account.token, thresholdHours, account.expires, account._tokenIssuedAt)
         )
 
         if (needsRefresh.length === 0) {
@@ -454,10 +524,10 @@ class TokenManager {
                 return
             }
 
-            const now = Math.floor(Date.now() / 1000)
+            const now = this._nowSeconds()
             if (decoded.exp <= now) {
                 stats.expired++
-            } else if (this.isTokenExpiringSoon(account.token, 6, account.expires)) {
+            } else if (this.isTokenExpiringSoon(account.token, 6, account.expires, account._tokenIssuedAt)) {
                 stats.expiringSoon++
             } else {
                 stats.valid++

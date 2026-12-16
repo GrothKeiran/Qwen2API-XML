@@ -114,6 +114,9 @@ class Account {
 
         // 认证状态变更监听器（用于解耦通知 models-map 等缓存模块，避免循环依赖）
         this._authStateListeners = new Set()
+        // 账户级刷新+提交单飞合并（防止手动与定时并发刷新重复写盘/重复通知）
+        this._inFlightAccountRefreshes = new Map()
+        this._autoRefreshRunning = false
 
         // cli请求次数定时刷新器
         this.cliRequestNumberInterval = null
@@ -132,13 +135,8 @@ class Account {
             // 加载账户信息
             await this.loadAccountTokens()
 
-            // 设置定期刷新令牌
-            if (config.autoRefresh) {
-                this.refreshInterval = setInterval(
-                    () => this.autoRefreshTokens(),
-                    (config.autoRefreshInterval || 21600) * 1000 // 默认6小时
-                )
-            }
+            // 设置定期刷新令牌检查器（支持短 TTL 静默分钟级检查与运行时重配）
+            this.configureAutoRefreshScheduler()
 
             this.isInitialized = true
             this.initError = null
@@ -186,6 +184,55 @@ class Account {
             return false
         }
         return this.accountRotator.hasAvailableAccount()
+    }
+
+    /**
+     * 配置或重启后台自动刷新检查器。
+     * 将本地过期检查与实际网络刷新解耦：每分钟（或用户配置的更短间隔）静默检查一次内存中的
+     * 令牌截止时间，仅在存在真正临期/过期令牌时才发起刷新；不可重入，unref 防止阻塞退出。
+     */
+    configureAutoRefreshScheduler() {
+        if (this.refreshInterval) {
+            clearInterval(this.refreshInterval)
+            this.refreshInterval = null
+        }
+
+        if (!config.autoRefresh) {
+            return
+        }
+
+        const configuredMs = Math.max(1, Number(config.autoRefreshInterval) || 21600) * 1000
+        const checkIntervalMs = Math.min(configuredMs, 60 * 1000)
+
+        this.refreshInterval = setInterval(() => {
+            this._runScheduledRefreshCheck()
+        }, checkIntervalMs)
+        if (typeof this.refreshInterval.unref === 'function') {
+            this.refreshInterval.unref()
+        }
+    }
+
+    /**
+     * 定时静默检查（无临期账户时零日志、零网络请求；不可重入）
+     * @private
+     */
+    async _runScheduledRefreshCheck() {
+        if (!this.isInitialized || this._autoRefreshRunning) {
+            return 0
+        }
+        const needsRefresh = this.getAccountsNeedingRefresh(24)
+        if (needsRefresh.length === 0) {
+            return 0
+        }
+        this._autoRefreshRunning = true
+        try {
+            return await this.autoRefreshTokens(24)
+        } catch (error) {
+            logger.error(`定时刷新检查异常: ${error.message || '未知错误'}`, 'TOKEN')
+            return 0
+        } finally {
+            this._autoRefreshRunning = false
+        }
     }
 
     /**
@@ -275,6 +322,7 @@ class Account {
                 if (loginResult.ok && loginResult.token && loginResult.expiresAt) {
                     account.token = loginResult.token
                     account.expires = loginResult.expiresAt
+                    account._tokenIssuedAt = loginResult.issuedAt
                 }
             }
             return account
@@ -491,6 +539,7 @@ class Account {
                 if (loginResult.ok && loginResult.token && loginResult.expiresAt) {
                     account.token = loginResult.token
                     account.expires = loginResult.expiresAt
+                    account._tokenIssuedAt = loginResult.issuedAt
                     validAccounts.push(account)
                 }
             }
@@ -503,29 +552,109 @@ class Account {
     /**
      * 令牌将在阈值内过期（或已失效）的账户
      * @param {number} thresholdHours - 过期阈值（小时）
+     * @param {{ force?: boolean }} [options]
      * @returns {Array} 需要刷新的账户
      */
-    getAccountsNeedingRefresh(thresholdHours = 24) {
+    getAccountsNeedingRefresh(thresholdHours = 24, options = {}) {
+        if (options && options.force === true) {
+            return [...this.accountTokens]
+        }
         return this.accountTokens.filter(account =>
-            this.tokenManager.isTokenExpiringSoon(account.token, thresholdHours, account.expires)
+            this.tokenManager.isTokenExpiringSoon(
+                account.token,
+                thresholdHours,
+                account.expires,
+                account._tokenIssuedAt
+            )
         )
+    }
+
+    /**
+     * 统一刷新并原子提交单个账户的认证字段（手动刷新与自动刷新共用）。
+     * - 合并同邮箱并发刷新/落盘/通知，防止重复提交；
+     * - 校验刷新前后账户对象引用一致，防止复活已删除或覆盖已重加账户；
+     * - 先持久化（非 none 模式）再原地更新同一对象引用，保留 stats/cli_info/proxy/lastUsedTimes/quotaCooldownUntil；
+     * - 立即同步 accountRotator 并通知认证状态变更，不等批量循环结束。
+     * @param {string} email
+     * @returns {Promise<{ ok: boolean, reason: string|null, account: Object|null }>}
+     * @private
+     */
+    async _refreshAndCommitAccount(email) {
+        if (!email) return { ok: false, reason: 'invalid_email', account: null }
+        if (this._inFlightAccountRefreshes.has(email)) {
+            return this._inFlightAccountRefreshes.get(email)
+        }
+
+        const task = (async () => {
+            const targetAccount = this.accountTokens.find(acc => acc.email === email)
+            if (!targetAccount) {
+                logger.error(`未找到邮箱为 ${email} 的账户`, 'ACCOUNT')
+                return { ok: false, reason: 'not_found', account: null }
+            }
+
+            const refreshed = await this.tokenManager.refreshToken(targetAccount)
+            if (!refreshed || !refreshed.token || !refreshed.expires) {
+                return { ok: false, reason: 'refresh_failed', account: null }
+            }
+
+            // 防止刷新异步期间账户被删除或替换后被复活/误写
+            const current = this.accountTokens.find(acc => acc.email === email)
+            if (!current || current !== targetAccount) {
+                logger.warn(`账户 ${email} 在令牌刷新期间已被移除或替换，放弃提交`, 'TOKEN')
+                return { ok: false, reason: 'account_changed', account: null }
+            }
+
+            const saved = await this.dataPersistence.saveAccount(email, {
+                password: current.password,
+                token: refreshed.token,
+                expires: refreshed.expires,
+                proxy: current.proxy ?? null
+            })
+            if (config.dataSaveMode !== 'none' && !saved) {
+                logger.error(`账户 ${email} 刷新后的令牌持久化失败，未提交更新`, 'TOKEN')
+                return { ok: false, reason: 'persist_failed', account: null }
+            }
+
+            // 仅原地更新认证字段，保留同一账户对象身份及运行期字段（stats / cli_info / proxy / fingerprint）
+            current.token = refreshed.token
+            current.expires = refreshed.expires
+            current._tokenIssuedAt = refreshed._tokenIssuedAt
+
+            // 单条同步 rotator（不重建列表，不重置轮询与冷却状态）
+            this.accountRotator.updateAccount(current)
+            this.accountRotator.resetFailures(email)
+            this._notifyAuthStateChange()
+
+            return { ok: true, reason: null, account: current }
+        })()
+
+        this._inFlightAccountRefreshes.set(email, task)
+        try {
+            return await task
+        } finally {
+            if (this._inFlightAccountRefreshes.get(email) === task) {
+                this._inFlightAccountRefreshes.delete(email)
+            }
+        }
     }
 
     /**
      * 自动刷新即将过期的令牌
      * @param {number} thresholdHours - 过期阈值（小时）
+     * @param {{ force?: boolean }} [options] - force=true 时强制刷新所有账户，跳过短 TTL 自适应过滤
      * @returns {Promise<number>} 成功刷新的令牌数量
      */
-    async autoRefreshTokens(thresholdHours = 24) {
+    async autoRefreshTokens(thresholdHours = 24, options = {}) {
         if (!this.isInitialized) {
             logger.warn('账户管理器尚未初始化，跳过自动刷新', 'TOKEN')
             return 0
         }
 
-        logger.info('开始自动刷新令牌...', 'TOKEN', '🔄')
+        const force = Boolean(options && options.force === true)
+        logger.info(force ? '开始强制刷新全部令牌...' : '开始自动刷新令牌...', 'TOKEN', '🔄')
 
         // 获取需要刷新的账户
-        const needsRefresh = this.getAccountsNeedingRefresh(thresholdHours)
+        const needsRefresh = this.getAccountsNeedingRefresh(thresholdHours, { force })
 
         if (needsRefresh.length === 0) {
             logger.info('没有需要刷新的令牌', 'TOKEN')
@@ -537,32 +666,15 @@ class Account {
         let successCount = 0
         let failedCount = 0
 
-        // 逐个刷新账户，每次成功后立即保存
-        for (const account of needsRefresh) {
+        // 逐个刷新账户，每成功一项立刻原地提交、同步 rotator 并失效旧模型缓存
+        for (let i = 0; i < needsRefresh.length; i++) {
+            const account = needsRefresh[i]
             try {
-                const updatedAccount = await this.tokenManager.refreshToken(account)
-                if (updatedAccount) {
-                    // 立即更新内存中的账户数据
-                    const index = this.accountTokens.findIndex(acc => acc.email === account.email)
-                    if (index !== -1) {
-                        this.accountTokens[index] = updatedAccount
-                    }
-
-                    // 立即保存到持久化存储
-                    await this.dataPersistence.saveAccount(account.email, {
-                        password: updatedAccount.password,
-                        token: updatedAccount.token,
-                        expires: updatedAccount.expires,
-                        proxy: updatedAccount.proxy ?? account.proxy ?? null
-                    })
-
-                    // 重置失败计数
-                    this.accountRotator.resetFailures(account.email)
+                const result = await this._refreshAndCommitAccount(account.email)
+                if (result.ok) {
                     successCount++
-
                     logger.info(`账户 ${account.email} 令牌刷新并保存成功 (${successCount}/${needsRefresh.length})`, 'TOKEN', '✅')
-                } else {
-                    // 记录失败的账户
+                } else if (result.reason !== 'account_changed' && result.reason !== 'not_found') {
                     this.accountRotator.recordFailure(account.email)
                     failedCount++
                     logger.error(`账户 ${account.email} 令牌刷新失败 (${failedCount} 个失败)`, 'TOKEN', '❌')
@@ -573,14 +685,10 @@ class Account {
                 logger.error(`账户 ${account.email} 刷新过程中出错`, 'TOKEN', '', error)
             }
 
-            // 添加延迟避免请求过于频繁
-            await this._delay(1000)
-        }
-
-        // 更新轮询器
-        this.accountRotator.setAccounts(this.accountTokens)
-        if (successCount > 0) {
-            this._notifyAuthStateChange()
+            // 添加延迟避免请求过于频繁（最后一条后无需额外等待）
+            if (i < needsRefresh.length - 1) {
+                await this._delay(1000)
+            }
         }
 
         logger.success(`令牌刷新完成: 成功 ${successCount} 个，失败 ${failedCount} 个`, 'TOKEN')
@@ -673,36 +781,8 @@ class Account {
      * @returns {Promise<boolean>} 刷新是否成功
      */
     async refreshAccountToken(email) {
-        const account = this.accountTokens.find(acc => acc.email === email)
-        if (!account) {
-            logger.error(`未找到邮箱为 ${email} 的账户`, 'ACCOUNT')
-            return false
-        }
-
-        const updatedAccount = await this.tokenManager.refreshToken(account)
-        if (updatedAccount) {
-            // 更新内存中的数据
-            const index = this.accountTokens.findIndex(acc => acc.email === email)
-            if (index !== -1) {
-                this.accountTokens[index] = updatedAccount
-            }
-
-            // 保存到持久化存储
-            await this.dataPersistence.saveAccount(email, {
-                password: updatedAccount.password,
-                token: updatedAccount.token,
-                expires: updatedAccount.expires,
-                proxy: updatedAccount.proxy ?? account.proxy ?? null
-            })
-
-            // 重置失败计数
-            this.accountRotator.resetFailures(email)
-            this._notifyAuthStateChange()
-
-            return true
-        }
-
-        return false
+        const result = await this._refreshAndCommitAccount(email)
+        return result.ok
     }
 
     /**
@@ -911,6 +991,7 @@ class Account {
                 password,
                 token: loginResult.token,
                 expires: loginResult.expiresAt,
+                _tokenIssuedAt: loginResult.issuedAt,
                 proxy: loginAccount.proxy,
                 fingerprint: loginAccount.fingerprint,
                 stats: createDefaultStats()
@@ -1166,6 +1247,8 @@ class Account {
             }
         })
 
+        this._autoRefreshRunning = false
+        this._inFlightAccountRefreshes.clear()
         this.accountRotator.reset()
         logger.info('账户管理器已清理资源', 'ACCOUNT', '🧹')
     }

@@ -99,6 +99,44 @@ const buildModelsRequestConfig = (chatBaseUrl, account) => {
     return requestConfig
 }
 
+const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/
+const sanitizeErrorCode = (raw) => {
+    const str = typeof raw === 'string' ? raw.trim() : ''
+    return SAFE_ERROR_CODE_RE.test(str) ? str : 'UPSTREAM_ERROR'
+}
+
+const buildModelsUpstreamError = ({ httpStatus = null, code = 'UPSTREAM_ERROR', reason = 'upstream_rejected' }) => {
+    const safeCode = sanitizeErrorCode(code)
+    const statusLabel = httpStatus ? `HTTP ${httpStatus}` : 'HTTP unknown'
+    const err = new Error(`获取模型列表被上游拒绝 (${statusLabel}, code=${safeCode})`)
+    err.httpStatus = httpStatus
+    err.upstreamCode = safeCode
+    err.reason = reason
+    return err
+}
+
+const formatModelsErrorForLog = (error) => {
+    if (!error || typeof error !== 'object') return 'UNKNOWN_ERROR'
+    if (error.httpStatus || error.upstreamCode) {
+        const parts = []
+        if (error.httpStatus) parts.push(`HTTP ${error.httpStatus}`)
+        if (error.upstreamCode) parts.push(`code=${sanitizeErrorCode(error.upstreamCode)}`)
+        return parts.join(', ')
+    }
+    const status = error.response?.status
+    if (status) {
+        const parsed = normalizeModelsResponse(error.response?.data)
+        const codePart = parsed.reason === 'upstream_rejected' && parsed.code
+            ? `, code=${sanitizeErrorCode(parsed.code)}`
+            : ''
+        return `HTTP ${status}${codePart}`
+    }
+    if (error.code && SAFE_ERROR_CODE_RE.test(String(error.code))) {
+        return `network=${error.code}`
+    }
+    return 'REQUEST_FAILED'
+}
+
 const fetchModelsFromUpstream = async (chatBaseUrl, account) => {
     const v2Url = `${chatBaseUrl}/api/v2/models/`
     const legacyUrl = `${chatBaseUrl}/api/models`
@@ -110,9 +148,11 @@ const fetchModelsFromUpstream = async (chatBaseUrl, account) => {
             return parsed.models
         }
         if (parsed.reason === 'upstream_rejected') {
-            const err = new Error(parsed.message || `获取模型列表被上游拒绝 (${parsed.code})`)
-            err.code = parsed.code
-            throw err
+            throw buildModelsUpstreamError({
+                httpStatus: response?.status || 200,
+                code: parsed.code,
+                reason: parsed.reason
+            })
         }
         // incompatible_shape -> 回退至旧版 /api/models
     } catch (error) {
@@ -127,11 +167,17 @@ const fetchModelsFromUpstream = async (chatBaseUrl, account) => {
         return legacyParsed.models
     }
     if (legacyParsed.reason === 'upstream_rejected') {
-        const err = new Error(legacyParsed.message || `获取模型列表被上游拒绝 (${legacyParsed.code})`)
-        err.code = legacyParsed.code
-        throw err
+        throw buildModelsUpstreamError({
+            httpStatus: legacyResponse?.status || 200,
+            code: legacyParsed.code,
+            reason: legacyParsed.reason
+        })
     }
-    throw new Error('模型列表响应格式不兼容')
+    throw buildModelsUpstreamError({
+        httpStatus: legacyResponse?.status || 200,
+        code: 'INCOMPATIBLE_SHAPE',
+        reason: 'incompatible_shape'
+    })
 }
 
 const getLatestModels = async (force = false) => {
@@ -151,10 +197,11 @@ const getLatestModels = async (force = false) => {
     }
 
     const chatBaseUrl = getChatBaseUrl()
-    const requestGeneration = cacheGeneration
     // 真正发包前只选一次账号，确保 token 与 proxy 归属同一账号
     const account = wantAuth ? accountManager.getAccount() : null
     const effectiveBucket = account?.token ? 'auth' : 'guest'
+    // 在选定账号之后再快照代次，仅拦截真正发包期间发生的认证状态变更
+    const requestGeneration = cacheGeneration
 
     const promise = fetchModelsFromUpstream(chatBaseUrl, account).then(models => {
         if (requestGeneration === cacheGeneration) {
@@ -165,7 +212,7 @@ const getLatestModels = async (force = false) => {
         }
         return models
     }).catch(error => {
-        logger.error(`获取模型列表失败: ${error.message}`, 'MODEL')
+        logger.error(`获取模型列表失败 (${formatModelsErrorForLog(error)})`, 'MODEL')
         // 刷新失败时仅回退到同一认证态的旧缓存，不重置时间戳避免永久延长错误状态
         const fallbackCache = caches[effectiveBucket]
         if (fallbackCache && fallbackCache.models) {

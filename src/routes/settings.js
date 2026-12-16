@@ -126,6 +126,10 @@ router.post('/setAutoRefresh', adminKeyVerify, async (req, res) => {
     }
     config.autoRefresh = autoRefresh
     config.autoRefreshInterval = autoRefreshInterval || 6 * 60 * 60
+    const accountManager = require('../utils/account')
+    if (typeof accountManager.configureAutoRefreshScheduler === 'function') {
+      accountManager.configureAutoRefreshScheduler()
+    }
     res.json({
       status: true,
       message: '自动刷新设置更新成功'

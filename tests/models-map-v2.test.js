@@ -293,4 +293,66 @@ describe('models-map v2 migration & guest cache invalidation', () => {
     assert.equal(recovered[0].id, 'qwen4-max')
     assert.equal(requests.length, 3)
   })
+
+  it('discards mid-flight stale responses after invalidation while caching subsequent fetches cleanly and sanitizing error logs', async () => {
+    const { logger } = require('../src/utils/logger.js')
+    const origError = logger.error
+    const logged = []
+    logger.error = (msg, ...rest) => {
+      logged.push(String(msg))
+      return origError.call(logger, msg, ...rest)
+    }
+
+    try {
+      accountStub._setAccounts([{ email: 'a@example.invalid', token: 'tok-old' }], true)
+      let releaseFirst
+      const firstGate = new Promise(resolve => { releaseFirst = resolve })
+      let reqIdx = 0
+
+      handler = (_req, res) => {
+        reqIdx += 1
+        if (reqIdx === 1) {
+          firstGate.then(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ success: true, data: { data: [{ id: 'stale-model' }] } }))
+          })
+          return
+        }
+        if (reqIdx === 2) {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ success: true, data: { data: AUTH_MODELS } }))
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+          success: false,
+          data: { code: 'unauthorized', details: 'RAW_SENSITIVE_DETAIL_TEXT' }
+        }))
+      }
+
+      const firstPromise = getLatestModels()
+      await new Promise(resolve => setTimeout(resolve, 20))
+
+      // Invalidate mid-flight (simulating token refresh completing while request 1 is in flight)
+      invalidateModelsCache()
+      const fresh = await getLatestModels()
+      assert.equal(fresh[0].id, 'qwen4-max')
+
+      // Stale request 1 now resolves -> must NOT overwrite fresh cache
+      releaseFirst()
+      await firstPromise
+      const cached = await getLatestModels()
+      assert.equal(cached[0].id, 'qwen4-max')
+      assert.equal(requests.length, 2, 'subsequent call must hit newly populated cache')
+
+      // Error logging must carry sanitized HTTP status + code and NEVER leak raw details
+      invalidateModelsCache()
+      const failed = await getLatestModels()
+      assert.deepEqual(failed, [])
+      assert.ok(logged.some(line => line.includes('HTTP 200') && line.includes('code=unauthorized')))
+      assert.ok(logged.every(line => !line.includes('RAW_SENSITIVE_DETAIL_TEXT')))
+    } finally {
+      logger.error = origError
+    }
+  })
 })

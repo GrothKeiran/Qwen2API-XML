@@ -901,6 +901,40 @@ const postChatRequest = async (body, options, currentAccount, currentToken, brea
     }
 }
 
+const SAFE_CHAT_ERROR_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/
+const sanitizeChatErrorCode = (raw, fallback = 'UPSTREAM_ERROR') => {
+    const str = typeof raw === 'string' ? raw.trim() : ''
+    return SAFE_CHAT_ERROR_CODE_RE.test(str) ? str : fallback
+}
+
+/**
+ * 规范化 /api/v2/chats/new 响应，保留结构化脱敏诊断分类。
+ * @param {*} responseData
+ * @param {number} [httpStatus]
+ * @returns {{ ok: boolean, chatId: string|null, kind: string|null, code: string|null, httpStatus: number|null }}
+ */
+const classifyCreateChatResponse = (responseData, httpStatus = 200) => {
+    if (responseData && typeof responseData === 'object' && !Array.isArray(responseData)) {
+        if (responseData.success === false) {
+            const rawCode = responseData.data?.code ?? responseData.code
+            const code = sanitizeChatErrorCode(rawCode, 'UPSTREAM_REJECTED')
+            const isAuth = /^unauthorized$/i.test(code)
+            return {
+                ok: false,
+                chatId: null,
+                kind: isAuth ? 'auth' : 'business_rejected',
+                code,
+                httpStatus
+            }
+        }
+        const id = responseData.data?.id
+        if (typeof id === 'string' && id.trim().length > 0) {
+            return { ok: true, chatId: id.trim(), kind: null, code: null, httpStatus }
+        }
+    }
+    return { ok: false, chatId: null, kind: 'missing_chat_id', code: 'MISSING_CHAT_ID', httpStatus }
+}
+
 /**
  * 生成chat_id
  * @param {string} currentToken
@@ -930,9 +964,9 @@ const generateChatID = async (currentToken, model, account, chatType = 't2t') =>
             headers
         }
 
-        applyProxyToAxiosConfig(requestConfig, account);
+        applyProxyToAxiosConfig(requestConfig, account)
 
-        // 对齐 chat.qwen.ai FE 0.3.19：chatId/project_id + normal 模式
+        // 对齐 chat.qwen.ai FE 0.3.65：chatId/project_id + normal 模式
         const response_data = await axios.post(`${chatBaseUrl}/api/v2/chats/new`, {
             chatId: '',
             models: [model],
@@ -942,10 +976,34 @@ const generateChatID = async (currentToken, model, account, chatType = 't2t') =>
             chat_mode: 'normal'
         }, requestConfig)
 
-        return response_data.data?.data?.id || null
+        const classified = classifyCreateChatResponse(response_data?.data, response_data?.status || 200)
+        if (classified.ok) {
+            return classified.chatId
+        }
+
+        if (classified.kind === 'auth') {
+            logger.error(`生成chat_id认证失败 (HTTP ${classified.httpStatus}, code=${classified.code}，请刷新账户令牌)`, 'CHAT')
+        } else if (classified.kind === 'business_rejected') {
+            logger.error(`生成chat_id被上游拒绝 (HTTP ${classified.httpStatus}, code=${classified.code})`, 'CHAT')
+        } else {
+            logger.error(`生成chat_id失败 (HTTP ${classified.httpStatus}, code=MISSING_CHAT_ID)`, 'CHAT')
+        }
+        return null
 
     } catch (error) {
-        logger.error('生成chat_id失败', 'CHAT', '', error.message)
+        const status = error?.response?.status
+        if (status === 401) {
+            logger.error('生成chat_id认证失败 (HTTP 401，请重新刷新账户令牌)', 'CHAT')
+        } else if (status === 403 || status === 429) {
+            logger.error(`生成chat_id被上游拒绝 (HTTP ${status})`, 'CHAT')
+        } else if (status) {
+            const rawCode = error?.response?.data?.data?.code ?? error?.response?.data?.code
+            const codeSuffix = rawCode ? `, code=${sanitizeChatErrorCode(rawCode)}` : ''
+            logger.error(`生成chat_id失败 (HTTP ${status}${codeSuffix})`, 'CHAT')
+        } else {
+            const transportCode = sanitizeChatErrorCode(error?.code, 'NETWORK_ERROR')
+            logger.error(`生成chat_id网络异常 (${transportCode})`, 'CHAT')
+        }
         return null
     }
 }
@@ -953,6 +1011,7 @@ const generateChatID = async (currentToken, model, account, chatType = 't2t') =>
 module.exports = {
     sendChatRequest,
     generateChatID,
+    classifyCreateChatResponse,
     buildAgentContextLivePrompt,
     compactAgentContextFallback,
     externalizeOversizedAgentContext,

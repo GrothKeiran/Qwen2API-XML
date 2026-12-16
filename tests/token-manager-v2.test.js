@@ -361,4 +361,33 @@ describe('TokenManager v2 signin & token lifecycle', () => {
       accountManager.destroy()
     }
   })
+
+  it('treats an expired external expires as invalid even if JWT exp is still in the future, and formats short TTL cleanly', () => {
+    let fakeNowSec = 1_800_000_000
+    const tm = new TokenManager({ nowMs: () => fakeNowSec * 1000 })
+
+    const futureJwt = makeJwt({ id: 'u-exp', exp: fakeNowSec + 3600 })
+    const expiredExternal = fakeNowSec - 10
+
+    // Expired external deadline MUST win over later JWT exp
+    assert.equal(tm.validateToken(futureJwt, expiredExternal), null)
+    assert.equal(tm.resolveTokenExpiry(futureJwt, expiredExternal), null)
+    assert.equal(tm.isTokenExpiringSoon(futureJwt, 24, expiredExternal), true)
+
+    // 15-minute short-TTL JWT without iat: with recorded issuedAt, must NOT refresh loop immediately
+    const shortNoIatJwt = makeJwt({ id: 'u-short', exp: fakeNowSec + 900 })
+    assert.equal(tm.isTokenExpiringSoon(shortNoIatJwt, 24, fakeNowSec + 900, fakeNowSec), false)
+    assert.equal(tm.formatTokenRemainingTime(shortNoIatJwt, fakeNowSec + 900), '15分钟')
+
+    // Advance clock into final 25% (< 225s remaining): now expiring soon
+    fakeNowSec += 700
+    assert.equal(tm.isTokenExpiringSoon(shortNoIatJwt, 24, 1_800_000_900, 1_800_000_000), true)
+    assert.equal(tm.formatTokenRemainingTime(shortNoIatJwt, 1_800_000_900), '3分钟')
+
+    // Under 60s shows seconds; over 3600s shows hours
+    fakeNowSec = 1_800_000_855
+    assert.equal(tm.formatTokenRemainingTime(shortNoIatJwt, 1_800_000_900), '45秒')
+    const twoHourJwt = makeJwt({ id: 'u-2h', exp: fakeNowSec + 7200 })
+    assert.equal(tm.formatTokenRemainingTime(twoHourJwt), '2小时')
+  })
 })
